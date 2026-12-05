@@ -34,10 +34,11 @@ class LibraryLock:
                 if exc.errno not in (errno.EAGAIN, errno.EACCES):
                     raise
                 if time.monotonic() >= deadline:
-                    os.close(fd)
+                    # 不在此关闭 fd：fd 由调用方的上下文管理器统一关闭，
+                    # 否则外层 finally 会二次 close 并抛出 EBADF 掩盖本异常。
                     raise LibraryBusy(
                         f"等待库{'排他' if exclusive else '共享'}锁超时（{timeout}s），"
-                        "可能有回收正在进行"
+                        "可能有回收或搬运正在进行"
                     ) from exc
                 time.sleep(0.02)
 

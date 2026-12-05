@@ -8,11 +8,16 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -26,6 +31,9 @@ from snapshelf.paths import object_relpath
 from snapshelf.storage import object_abs_path
 
 from tests import _workers
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CLI_PATH = os.path.join(_PROJECT_ROOT, "snapshelf", "cli.py")
 
 
 def write_file(path: str, content: bytes) -> None:
@@ -52,6 +60,36 @@ def tree_data(root: str) -> dict[str, bytes]:
             rel = os.path.relpath(p, root).replace(os.sep, "/")
             out[rel] = read_file(p)
     return out
+
+
+def wait_for_file(path: str, timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.01)
+    return os.path.exists(path)
+
+
+def read_json(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class GateCheckpointLibrary(SnapshotLibrary):
+    """同进程线程交错用：到达检查点时置 reached 并等待 release 事件。"""
+
+    def __init__(self, root: str, reached: threading.Event, release: threading.Event,
+                 **kwargs):
+        kwargs.setdefault("auto_reap", False)
+        super().__init__(root, **kwargs)
+        self._reached = reached
+        self._release = release
+
+    def _checkpoint(self, name: str) -> None:
+        if name == "restore_after_stage":
+            self._reached.set()
+            self._release.wait(timeout=30)
 
 
 class SnapShelfTestCase(unittest.TestCase):
@@ -615,6 +653,356 @@ class SnapShelfTestCase(unittest.TestCase):
                 )
             )
         )
+
+    # -------------------------------------------------------------- #
+    # 11. 撤回/交付交错的新线性化语义（任务修正点）
+    # -------------------------------------------------------------- #
+    def _run_cli(self, *cli_args: str, timeout: float = 40.0) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-I", _CLI_PATH, "--lib", self.libdir, *cli_args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def _spawn_worker(self, target, args: tuple):
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(target=target, args=args)
+        p.start()
+        return p
+
+    def test_interleaved_cli_withdraw_while_restore_paused_never_shows_path(
+        self,
+    ) -> None:
+        """搬运暂停时另一进程经正常 CLI 撤回；被撤回路径在目标中从未出现。"""
+        make_tree(self.src, {"keep.txt": b"keep-bytes", "race.tmp": b"race-bytes"})
+        self.lib.backup_directory(self.src)  # v1（备份作业 id=1）
+
+        dest = os.path.join(self.tmp, "inter-dest")
+        ready = os.path.join(self.tmp, "inter-ready")
+        continue_file = os.path.join(self.tmp, "inter-continue")
+        result_file = os.path.join(self.tmp, "inter-result.json")
+
+        # 监视线程：在整个交错期间反复扫描目标目录，记录任何一瞬间出现的
+        # 被撤回文件（旧的"先发布后删除"实现会在这里被抓到）。
+        forbidden_seen: list[str] = []
+        stop_watch = threading.Event()
+
+        def watch_target() -> None:
+            while not stop_watch.is_set():
+                if os.path.isdir(dest):
+                    for dirpath, _dirs, names in os.walk(dest):
+                        if "race.tmp" in names:
+                            forbidden_seen.append(os.path.join(dirpath, "race.tmp"))
+                time.sleep(0.001)
+
+        watcher = threading.Thread(target=watch_target, daemon=True)
+        watcher.start()
+        p = self._spawn_worker(
+            _workers.restore_pause_worker,
+            (self.libdir, 1, dest, ready, continue_file, result_file),
+        )
+        try:
+            self.assertTrue(wait_for_file(ready), "暂停的恢复 worker 未到达检查点")
+            job_id = int(read_file(ready).strip())
+
+            # 恢复搬运暂停中（子进程持有共享库锁）：正常 CLI 撤回必须快速确认。
+            t0 = time.monotonic()
+            cp = self._run_cli("withdraw", "--path", "race.tmp")
+            cli_elapsed = time.monotonic() - t0
+            self.assertEqual(cp.returncode, 0, f"CLI 撤回失败:\n{cp.stderr}")
+            self.assertLess(
+                cli_elapsed, 15.0, f"CLI 撤回被暂停的搬运阻塞 {cli_elapsed:.1f}s"
+            )
+            self.assertIn("race.tmp", cp.stdout)
+            self.assertTrue(
+                any(w.relpath == "race.tmp" for w in self.lib.list_withdrawals())
+            )
+
+            # 撤回确认在先，然后才放行恢复进入发布屏障。
+            write_file(continue_file, b"go")
+            p.join(30)
+            self.assertEqual(p.exitcode, 0, "交错恢复 worker 异常退出")
+            self.assertTrue(os.path.exists(result_file))
+            outcome = read_json(result_file)
+            self.assertTrue(outcome["ok"], f"恢复结局非成功: {outcome}")
+            self.assertEqual(outcome["job_id"], job_id)
+
+            stop_watch.set()
+            watcher.join(5)
+
+            # 目标成品恰好是撤回后的最新可见集；监视期内从未出现该路径。
+            data = tree_data(dest)
+            self.assertEqual(set(data), {"keep.txt"})
+            self.assertEqual(data["keep.txt"], b"keep-bytes")
+            self.assertEqual(forbidden_seen, [])
+            self.assertEqual(outcome["delivered"], 1)
+            self.assertEqual(len(data), outcome["delivered"])
+            self.assertFalse(
+                os.path.exists(f"{dest}.snapshelf-stage-{job_id}")
+            )
+            self.assertEqual(self.lib._get_job(job_id).state, "committed")
+        finally:
+            stop_watch.set()
+            if p.is_alive():
+                p.terminate()
+                p.join(5)
+
+    def test_withdraw_after_delivery_keeps_product_and_survives_reopen(self) -> None:
+        """完整目录先交付后，撤回只影响库可见性；重开后成品原样保留。"""
+        make_tree(self.src, {"keep.txt": b"keep", "late.tmp": b"late"})
+        self.lib.backup_directory(self.src)
+        dest = os.path.join(self.tmp, "delivered")
+        result = self.lib.restore_version(1, dest)
+        self.assertEqual(result.delivered_files, 2)
+        self.assertEqual(set(tree_data(dest)), {"keep.txt", "late.tmp"})
+
+        # 交付之后再撤回：库内可见性变化，磁盘成品一个文件都不动。
+        self.lib.withdraw("late.tmp")
+        self.assertTrue(os.path.isfile(os.path.join(dest, "late.tmp")))
+        self.assertEqual(
+            {f.relpath for f in self.lib.list_files(1)}, {"keep.txt"}
+        )
+
+        self.lib.close()
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        try:
+            data = tree_data(dest)
+            self.assertEqual(set(data), {"keep.txt", "late.tmp"})
+            self.assertEqual(data["late.tmp"], b"late")
+            self.assertEqual(
+                {f.relpath for f in lib2.list_files(1)}, {"keep.txt"}
+            )
+            restore_jobs = [j for j in lib2.list_jobs() if j.kind == "restore"]
+            self.assertTrue(restore_jobs)
+            self.assertTrue(all(j.state == "committed" for j in restore_jobs))
+        finally:
+            lib2.close()
+
+    def test_restore_never_overwrites_target_created_during_transport(self) -> None:
+        """恢复期间被后来创建的同名目标（哪怕空目录）不得被覆盖。"""
+        make_tree(self.src, {"a.bin": b"a" * 64})
+        self.lib.backup_directory(self.src)
+        dest = os.path.join(self.tmp, "late-target")
+        ready = os.path.join(self.tmp, "late-ready")
+        continue_file = os.path.join(self.tmp, "late-continue")
+        result_file = os.path.join(self.tmp, "late-result.json")
+
+        p = self._spawn_worker(
+            _workers.restore_pause_worker,
+            (self.libdir, 1, dest, ready, continue_file, result_file),
+        )
+        try:
+            self.assertTrue(wait_for_file(ready))
+            job_id = int(read_file(ready).strip())
+
+            # 暂停期间另一个进程创建了同名空目录。
+            os.makedirs(dest)
+            write_file(continue_file, b"go")
+            p.join(30)
+            self.assertEqual(p.exitcode, 0, "worker 应捕获冲突并回传结果")
+
+            outcome = read_json(result_file)
+            self.assertFalse(outcome["ok"], f"应当因目标占用失败: {outcome}")
+            self.assertEqual(outcome["error"], "RestoreConflict")
+
+            # 用户的空目录原样保留，没有被发布改名覆盖。
+            self.assertTrue(os.path.isdir(dest))
+            self.assertEqual(os.listdir(dest), [])
+            # 本作业暂存已清理，作业终结为失败。
+            self.assertFalse(os.path.exists(f"{dest}.snapshelf-stage-{job_id}"))
+            self.assertEqual(self.lib._get_job(job_id).state, "failed")
+
+            # 换一个全新目标即可重跑成功。
+            dest2 = os.path.join(self.tmp, "rerun-target")
+            result = self.lib.restore_version(1, dest2)
+            self.assertEqual(tree_data(dest2), {"a.bin": b"a" * 64})
+            self.assertEqual(result.delivered_files, 1)
+        finally:
+            if p.is_alive():
+                p.terminate()
+                p.join(5)
+
+    def test_killed_undelivered_restore_cleans_stage_keeps_user_dir(self) -> None:
+        """强杀于发布前：重开清理本次暂存、标记失败可重跑，同名用户目录保留。"""
+        make_tree(self.src, {"a.bin": b"A" * 50, "b.bin": b"B" * 50})
+        self.lib.backup_directory(self.src)
+        dest = os.path.join(self.tmp, "kill-stage-dest")
+        ready = os.path.join(self.tmp, "kill-stage-ready")
+
+        p = self._spawn_worker(
+            _workers.restore_kill_at_stage_worker, (self.libdir, 1, dest, ready)
+        )
+        try:
+            self.assertTrue(wait_for_file(ready))
+            job_id = int(read_file(ready).strip())
+            p.join(10)
+            self.assertEqual(p.exitcode, 9)  # os._exit(9) 真实硬退出
+            time.sleep(0.8)  # 超过 stale_age，使作业成为孤儿
+
+            # 强杀后、重开前，用户在同名路径创建了自己的目录（含文件/空目录）。
+            os.makedirs(os.path.join(dest, "user-empty-sub"))
+            write_file(os.path.join(dest, "my-user.txt"), b"USER-DATA")
+
+            lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+            try:
+                self.assertTrue(os.path.isfile(os.path.join(dest, "my-user.txt")))
+                self.assertEqual(
+                    read_file(os.path.join(dest, "my-user.txt")), b"USER-DATA"
+                )
+                self.assertTrue(os.path.isdir(os.path.join(dest, "user-empty-sub")))
+                # 本次暂存被清理。
+                self.assertFalse(
+                    os.path.exists(f"{dest}.snapshelf-stage-{job_id}")
+                )
+                jobs = {j.id: j for j in lib2.list_jobs()}
+                self.assertEqual(jobs[job_id].state, "failed")
+                self.assertEqual(lib2.list_jobs(include_terminal=False), [])
+            finally:
+                lib2.close()
+
+            # 库仍可重跑：全新路径恢复内容一致；占用同名用户目录仍拒绝覆盖。
+            dest2 = os.path.join(self.tmp, "rerun-after-stage-kill")
+            result = self.lib.restore_version(1, dest2)
+            self.assertEqual(tree_data(result.target), tree_data(self.src))
+            with self.assertRaises(RestoreConflict):
+                self.lib.restore_version(1, dest)
+        finally:
+            if p.is_alive():
+                p.terminate()
+                p.join(5)
+
+    def test_killed_after_publish_reconciles_delivery_and_keeps_product(self) -> None:
+        """强杀于发布后/提交前：重开识别已交付作业、保留成品且结果与目录一致。"""
+        files = {"keep.txt": b"K" * 128, "sub/asset.bin": b"Z" * 200}
+        make_tree(self.src, files)
+        self.lib.backup_directory(self.src)
+        dest = os.path.join(self.tmp, "kill-published-dest")
+        ready = os.path.join(self.tmp, "kill-pub-ready")
+
+        p = self._spawn_worker(
+            _workers.restore_kill_after_publish_worker,
+            (self.libdir, 1, dest, ready),
+        )
+        try:
+            self.assertTrue(wait_for_file(ready))
+            job_id = int(read_file(ready).strip())
+            p.join(10)
+            self.assertEqual(p.exitcode, 9)
+            time.sleep(0.8)
+
+            # 重开前成品已通过原子改名完整落盘。
+            self.assertTrue(os.path.isdir(dest))
+            self.assertEqual(tree_data(dest), files)
+
+            lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+            try:
+                job = next(j for j in lib2.list_jobs() if j.id == job_id)
+                # 已交付的作业被识别并对账为 committed，而不是被当孤儿删掉。
+                self.assertEqual(job.state, "committed")
+                # 成品保留且内容与备份完全一致。
+                self.assertEqual(tree_data(dest), files)
+                # 交付凭据与暂存残留被清理。
+                receipts_dir = os.path.join(
+                    self.libdir, "meta", "restore-receipts"
+                )
+                leftover = (
+                    os.listdir(receipts_dir) if os.path.isdir(receipts_dir) else []
+                )
+                self.assertEqual(leftover, [])
+                self.assertFalse(
+                    os.path.exists(f"{dest}.snapshelf-stage-{job_id}")
+                )
+                self.assertEqual(lib2.list_jobs(include_terminal=False), [])
+                # 作业可见清单文件数与成品目录实际文件数一致。
+                self.assertEqual(len(lib2.list_files(1)), len(tree_data(dest)))
+            finally:
+                lib2.close()
+
+            # 对账重开后库仍可正常恢复到新目录。
+            dest2 = os.path.join(self.tmp, "after-reconcile")
+            result = self.lib.restore_version(1, dest2)
+            self.assertEqual(tree_data(result.target), files)
+            self.assertEqual(result.delivered_files, len(files))
+        finally:
+            if p.is_alive():
+                p.terminate()
+                p.join(5)
+
+    def test_asset_named_like_internal_marker_delivered_by_original_name(self) -> None:
+        """素材与内部作业标记同名时按原名交付；API/CLI 报告文件数与实际一致。"""
+        # 全新库中第一次备份为作业 id=1；下面的 API 恢复作业 id=2，
+        # 旧实现写入暂存树的标记恰为 .snapshelf-restore-job-2。
+        marker_name = ".snapshelf-restore-job-2"
+        make_tree(
+            self.src,
+            {marker_name: b"MARKER-COLLISION-CONTENT", "normal.txt": b"n"},
+        )
+        self.lib.backup_directory(self.src)
+
+        dest_api = os.path.join(self.tmp, "collision-api")
+        result = self.lib.restore_version(1, dest_api)
+        actual = tree_data(dest_api)
+        self.assertEqual(result.delivered_files, 2)
+        self.assertEqual(len(actual), result.delivered_files)  # 报告==实际
+        self.assertEqual(actual[marker_name], b"MARKER-COLLISION-CONTENT")
+        self.assertEqual(actual["normal.txt"], b"n")
+
+        # 经正常 CLI 恢复：解析"交付 N 个文件"并与磁盘实际计数核对。
+        dest_cli = os.path.join(self.tmp, "collision-cli")
+        cp = self._run_cli(
+            "restore", "--version", "1", "--dest", dest_cli, timeout=40
+        )
+        self.assertEqual(cp.returncode, 0, f"CLI restore 失败:\n{cp.stderr}")
+        match = re.search(r"交付\s*(\d+)\s*个文件", cp.stdout)
+        self.assertIsNotNone(match, f"CLI 输出缺少文件数: {cp.stdout!r}")
+        reported = int(match.group(1))
+        actual_cli = tree_data(dest_cli)
+        self.assertEqual(reported, len(actual_cli))
+        self.assertEqual(reported, 2)
+        self.assertEqual(actual_cli[marker_name], b"MARKER-COLLISION-CONTENT")
+
+    def test_inprocess_withdraw_during_paused_restore_pruned_before_publish(
+        self,
+    ) -> None:
+        """同进程线程交错：暂停点之后确认的撤回在发布前从暂存剔除。"""
+        make_tree(self.src, {"keep.txt": b"k", "race.tmp": b"r"})
+        self.lib.backup_directory(self.src)
+        dest = os.path.join(self.tmp, "thread-inter-dest")
+        job = self.lib.begin_restore(1, dest)
+
+        reached = threading.Event()
+        release = threading.Event()
+        hooked = GateCheckpointLibrary(self.libdir, reached, release)
+        outcome: dict = {}
+
+        def run_restore() -> None:
+            try:
+                outcome["result"] = hooked.complete_restore(job.id)
+            except BaseException as exc:  # noqa: BLE001
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run_restore)
+        thread.start()
+        try:
+            self.assertTrue(reached.wait(10), "恢复未在检查点暂停")
+            w = self.lib.withdraw("race.tmp")
+            self.assertGreater(w.seq, job.id)
+            release.set()
+            thread.join(15)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("error", outcome, f"恢复异常: {outcome.get('error')!r}")
+
+            result = outcome["result"]
+            self.assertEqual(result.delivered_files, 1)
+            self.assertEqual(set(tree_data(dest)), {"keep.txt"})
+            self.assertFalse(
+                os.path.exists(f"{dest}.snapshelf-stage-{job.id}")
+            )
+        finally:
+            release.set()
+            thread.join(5)
+            hooked.close()
 
 
 # ---------------------------------------------------------------------- #

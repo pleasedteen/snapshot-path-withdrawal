@@ -24,7 +24,13 @@ if _PROJECT_ROOT not in sys.path:
 def main() -> int:
     start = time.monotonic()
     loader = unittest.TestLoader()
-    suite = loader.loadTestsFromName("tests.test_snapshelf")
+    # 发现 tests/ 下全部 test_*.py：除既有端到端用例外，还包含撤回/交付
+    # 交错、CLI 并发撤回、强杀发布恢复等验证用例，保证"一条命令"跑完。
+    suite = loader.discover(
+        os.path.join(_PROJECT_ROOT, "tests"),
+        pattern="test_*.py",
+        top_level_dir=_PROJECT_ROOT,
+    )
     runner = unittest.TextTestRunner(verbosity=2, descriptions=True)
     result = runner.run(suite)
     elapsed = time.monotonic() - start

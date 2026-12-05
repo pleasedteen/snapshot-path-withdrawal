@@ -24,9 +24,10 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from . import db as dbmod
-from . import storage
+from . import delivery, storage
 from .errors import (
     InvalidPath,
+    LibraryBusy,
     LibraryClosed,
     PayloadCorrupted,
     RestoreConflict,
@@ -44,8 +45,15 @@ from .models import (
 )
 from .paths import iter_regular_files, normalize_relpath, relpath_to_fs
 
-# 恢复暂存目录里放置的作业标记，崩溃清理据此辨认自己人，避免误删用户目录。
-_MARKER_PREFIX = ".snapshelf-restore-job-"
+# 恢复暂存目录后缀：``{dest}{_STAGE_SUFFIX}{job_id}``，与目标目录同级，
+# 保证最后一次 rename 是同文件系统内的原子操作。
+_STAGE_SUFFIX = ".snapshelf-stage-"
+
+# 重开库时的启动清理只做短等待：若另一个进程正持有共享锁搬运（例如搬运
+# 被测试/操作员暂停），不应让一次普通 CLI（如 withdraw）在构造库时卡在
+# 排他锁上；本轮跳过孤儿清理即可——强杀进程的锁由内核立即释放，下一次
+# 重开仍会完成清理。
+_STARTUP_REAP_LOCK_TIMEOUT = 0.5
 
 
 class SnapshotLibrary:
@@ -80,8 +88,12 @@ class SnapshotLibrary:
             conn.close()
 
         if auto_reap:
-            # 启动时排他清理上一个进程残留的孤儿作业与半成品。
-            self.reap_stale_jobs()
+            # 启动时排他清理上一个进程残留的孤儿作业与半成品。锁等待刻意很短：
+            # 若有活进程正在搬运（持有共享锁），本轮跳过清理，绝不阻塞普通命令。
+            try:
+                self.reap_stale_jobs(lock_timeout=_STARTUP_REAP_LOCK_TIMEOUT)
+            except LibraryBusy:
+                pass
 
     # ------------------------------------------------------------------ #
     # 基础设施
@@ -194,6 +206,29 @@ class SnapshotLibrary:
                 conn.close()
         except Exception:
             pass
+
+    def _checkpoint(self, name: str) -> None:
+        """协作检查点：生产路径为空操作；交错/强杀验证的 worker 可覆盖它，
+        在"暂存完成待发布"或"已发布待提交"处暂停或硬退出，以确定性地制造
+        撤回与交付的交错。"""
+        return None
+
+    @staticmethod
+    def _stage_remove_rel(stage: str, relpath: str) -> None:
+        """从暂存目录删除一个已被撤回命中的文件，并清掉变空的父目录；
+        绝不删除暂存根目录本身（全部文件都被撤回时仍要发布空目录）。"""
+        path = relpath_to_fs(relpath, stage)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        parent = os.path.dirname(path)
+        while parent and parent != os.path.abspath(stage):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
 
     # ------------------------------------------------------------------ #
     # 备份（两阶段：先受理，后搬运）
@@ -339,26 +374,43 @@ class SnapshotLibrary:
             conflicts.extend(r["relpath"] for r in rows)
         return conflicts
 
-    def _build_stage(self, conn, job_id: int, version: int, stage: str) -> list[str]:
-        """按当前可见集构建（或重建）恢复暂存目录，返回交付的相对路径列表。"""
+    def _build_stage(
+        self, conn: sqlite3.Connection, job_id: int, stage: str, rows: list[sqlite3.Row]
+    ) -> list[str]:
+        """按给定清单行构建（或重建）恢复暂存目录，返回交付的相对路径列表。
+
+        暂存树内**不放任何内部标记文件**：作业归属与崩溃对账由库内
+        ``meta/restore-receipts/{job_id}.json`` 凭据承担，因此素材即使与
+        内部标记同名也按原名交付，不会发生标记覆盖/误删素材。
+        """
         if os.path.exists(stage):
             shutil.rmtree(stage)
         os.makedirs(stage)
-        with open(
-            os.path.join(stage, f"{_MARKER_PREFIX}{job_id}"), "w", encoding="utf-8"
-        ) as fh:
-            fh.write(str(job_id))
-        rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version,)).fetchall()
-        relpaths = [r["relpath"] for r in rows]
+        relpaths: list[str] = []
         for r in rows:
             src_obj = storage.object_abs_path(self.root, r["sha256"])
             out_path = relpath_to_fs(r["relpath"], stage)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             shutil.copyfile(src_obj, out_path)
+            relpaths.append(r["relpath"])
             self._heartbeat(conn, job_id)
         return relpaths
 
     def complete_restore(self, job_id: int) -> RestoreResult:
+        """执行已受理恢复的载荷核验、暂存与原子交付。
+
+        撤回/交付的线性化规则（与 :meth:`withdraw` 的 ``BEGIN IMMEDIATE``
+        写事务互斥）：
+
+        * 撤回事务先提交 → 发布屏障复核到新墓碑，在改名**之前**把命中路径
+          从暂存树剔除。被撤回文件永远不会出现在目标目录，连一瞬间都不会；
+          恢复仍以"撤回后的最新可见集"成功交付。
+        * 发布屏障（含不覆盖改名与作业提交）先完成 → 之后的撤回只改变库内
+          可见性，已交付的成品目录原样保留，重开库也不被清理。
+
+        发布使用 ``renameat2(RENAME_NOREPLACE)``：恢复期间被其他进程/用户
+        后来创建的同名目标（哪怕是空目录）不会被覆盖。
+        """
         self._require_open()
         job = self._get_job(job_id)
         if job.kind != "restore":
@@ -369,38 +421,42 @@ class SnapshotLibrary:
         dest = job.detail
         assert version is not None
 
-        if os.path.exists(dest):
-            raise RestoreConflict(f"恢复目标已存在: {dest}（可处理后重跑该作业）")
+        # 快速预检（受理后可能已经过去很久；权威判定在发布屏障内）。
+        if os.path.lexists(dest):
+            raise RestoreConflict(f"恢复目标已存在: {dest}（恢复只交付到全新目录）")
+
+        stage = f"{dest}{_STAGE_SUFFIX}{job_id}"
+        final_relpaths: list[str] = []
+        published = False
 
         with self._lock.shared(self._lock_timeout):
             conn = self._new_conn()
-            stage = f"{dest}.snapshelf-stage-{job_id}"
             try:
                 self._mark(conn, job_id, "running")
                 rows = conn.execute(
                     dbmod.VISIBLE_FILES_SQL, (version,)
                 ).fetchall()
 
-                # 钉住本次需要的全部对象。
+                # 钉住本次清单需要的全部对象。
                 for r in rows:
                     conn.execute(
                         "INSERT OR IGNORE INTO job_pins(job_id,sha256) VALUES(?,?)",
                         (job_id, r["sha256"]),
                     )
 
-                # 1) 受理后生效的撤回：本作业不得交付这些路径，直接失败可重跑。
+                # 受理后、本次搬运前已确认的撤回（墓碑 seq >= 本恢复作业 id）：
+                # 这些路径不进入核验与暂存，直接按最新可见集交付。
                 relpaths = [r["relpath"] for r in rows]
-                conflicts = self._has_delivery_conflict(conn, job_id, relpaths)
-                if conflicts:
-                    self._fail_job(job_id)
-                    raise SnapShelfError(
-                        "恢复被撤回拦截，以下路径在该恢复受理后已撤回，"
-                        f"不会交付半成品: {sorted(set(conflicts))}"
-                    )
+                early_conflicts = set(
+                    self._has_delivery_conflict(conn, job_id, relpaths)
+                )
+                candidate_rows = [
+                    r for r in rows if r["relpath"] not in early_conflicts
+                ]
 
-                # 2) 先核验全部所需载荷，任一损坏都不创建任何交付内容。
+                # 先核验全部交付候选载荷，任一损坏都在创建输出前抛错。
                 corrupted: list[tuple] = []
-                for r in rows:
+                for r in candidate_rows:
                     reason = storage.verify_object(self.root, r["sha256"], r["size"])
                     if reason is not None:
                         conn.execute(
@@ -421,73 +477,118 @@ class SnapshotLibrary:
                         corrupted,
                     )
 
-                # 3) 构建暂存目录（对用户不可见为成品）。
-                relpaths = self._build_stage(conn, job_id, version, stage)
+                # 构建暂存目录（对用户不可见为成品；树内无内部标记）。
+                final_relpaths = self._build_stage(
+                    conn, job_id, stage, candidate_rows
+                )
 
-                # 4) 交付前核验撤回边界与目标占用。
-                conflicts = self._has_delivery_conflict(conn, job_id, relpaths)
-                if conflicts:
-                    shutil.rmtree(stage, ignore_errors=True)
-                    self._fail_job(job_id)
-                    raise SnapShelfError(
-                        "恢复交付前被撤回拦截，未发布目录: "
-                        f"{sorted(set(conflicts))}"
-                    )
-                if os.path.exists(dest):
-                    shutil.rmtree(stage, ignore_errors=True)
-                    self._fail_job(job_id)
-                    raise RestoreConflict(f"恢复目标在恢复期间被创建: {dest}")
+                # 交错验证检查点：此刻暂存已完整、尚未进入发布屏障。测试可
+                # 在此暂停（共享锁仍持有），另一进程仍可经正常 CLI 撤回。
+                self._checkpoint("restore_after_stage")
 
-                # 5) 原子重命名发布，并循环消除"检查通过后、重命名前撤回落库"
-                #    的竞态窗口：发布后发现新撤回就撤下成品、按最新可见集
-                #    重建暂存后重试，保证撤回生效后绝不留下含该路径的成品。
-                conflicts = []
-                for _ in range(3):
-                    os.replace(stage, dest)
-                    conflicts = self._has_delivery_conflict(conn, job_id, relpaths)
-                    if not conflicts:
-                        break
-                    self._remove_owned_dest(dest, job_id)
-                    relpaths = self._build_stage(conn, job_id, version, stage)
-                if conflicts:
-                    shutil.rmtree(stage, ignore_errors=True)
-                    self._fail_job(job_id)
-                    raise SnapShelfError(
-                        "恢复发布瞬间被撤回拦截，已撤回交付目录，可重跑: "
-                        f"{sorted(set(conflicts))}"
-                    )
-
-                # 6) 成功：移除作业标记，原子提交终结状态。
-                marker_final = os.path.join(dest, f"{_MARKER_PREFIX}{job_id}")
+                # 发布屏障：一个 IMMEDIATE 写事务把"撤回边界复核 → 目标占用
+                # 复核 → 凭据落盘 → 原子不覆盖发布 → 作业终结"串成线性化点。
+                # withdraw 同样使用 BEGIN IMMEDIATE，故两者不可能交错于
+                # "复核之后、改名之前"。
+                barrier = self._new_conn()
                 try:
-                    os.unlink(marker_final)
-                except FileNotFoundError:
-                    pass
-                conn.execute("BEGIN IMMEDIATE")
-                self._mark(conn, job_id, "committed")
-                conn.execute("DELETE FROM job_pins WHERE job_id=?", (job_id,))
-                conn.commit()
+                    barrier.execute("BEGIN IMMEDIATE")
+
+                    new_conflicts = self._has_delivery_conflict(
+                        barrier, job_id, final_relpaths
+                    )
+                    if new_conflicts:
+                        # 撤回先于屏障确认：发布前剔除，目标中永不出现该路径。
+                        conflict_set = set(new_conflicts)
+                        for rel in new_conflicts:
+                            self._stage_remove_rel(stage, rel)
+                        final_relpaths = [
+                            p for p in final_relpaths if p not in conflict_set
+                        ]
+
+                    if os.path.lexists(dest):
+                        barrier.rollback()
+                        raise RestoreConflict(
+                            f"恢复目标在交付前已存在（可能被其他进程创建，"
+                            f"含空目录），不予覆盖: {dest}"
+                        )
+
+                    # 交付凭据写在库内 meta，不在成品树中；强杀于发布后、
+                    # 提交前时，重开库可据此识别并保留成品。
+                    by_rel = {r["relpath"]: r for r in candidate_rows}
+                    receipt_files = []
+                    for rel in final_relpaths:
+                        r = by_rel[rel]
+                        receipt_files.append(
+                            {
+                                "relpath": rel,
+                                "sha256": r["sha256"],
+                                "size": r["size"],
+                            }
+                        )
+                    delivery.write_receipt(
+                        self.root,
+                        job_id,
+                        {
+                            "job_id": job_id,
+                            "kind": "restore",
+                            "dest": dest,
+                            "version": version,
+                            "file_count": len(final_relpaths),
+                            "files": receipt_files,
+                            "created_at": dbmod.now(),
+                        },
+                    )
+
+                    # 原子、不覆盖发布（renameat2 NOREPLACE；空目标也 EEXIST）。
+                    try:
+                        delivery.atomic_publish_directory(stage, dest)
+                    except FileExistsError as exc:
+                        barrier.rollback()
+                        raise RestoreConflict(
+                            f"恢复目标在发布瞬间已存在，未覆盖: {dest}"
+                        ) from exc
+                    published = True
+
+                    # 交错/强杀检查点：成品已原子落盘，作业尚未提交。
+                    # 覆盖该钩子的验证 worker 可在此 os._exit 模拟 SIGKILL。
+                    self._checkpoint("restore_after_publish")
+
+                    barrier.execute(
+                        "UPDATE jobs SET state='committed', heartbeat=? WHERE id=?",
+                        (dbmod.now(), job_id),
+                    )
+                    barrier.execute(
+                        "DELETE FROM job_pins WHERE job_id=?", (job_id,)
+                    )
+                    barrier.commit()
+                finally:
+                    barrier.close()
+
+                # 正常提交后凭据已完成使命；删除失败也无妨（reap 只处理
+                # 非终结作业，残留凭据不会影响任何已交付成品）。
+                delivery.remove_receipt(self.root, job_id)
             except BaseException:
+                # 发布未成功：stage 是本作业自己的暂存，清理安全。
                 shutil.rmtree(stage, ignore_errors=True)
-                # 仅当目标目录带着本作业标记时才清理，绝不误删用户目录。
-                self._remove_owned_dest(dest, job_id)
+                if not published:
+                    # dest 只有在 rename 成功后才可能是本作业的成品；
+                    # 未发布时 dest 若存在必属用户/其他进程，绝不删除。
+                    delivery.remove_receipt(self.root, job_id)
                 self._fail_job(job_id)
                 raise
             finally:
                 conn.close()
 
+        # 报告文件数以成品目录实际普通文件数为准，保证"报告与实际一致"
+        # （素材与内部标记同名等任何情况都不会多报/少报）。
+        actual_files = delivery.count_regular_files(dest)
         return RestoreResult(
             job=self._get_job(job_id),
             version=version,
             target=dest,
-            delivered_files=len(relpaths),
+            delivered_files=actual_files,
         )
-
-    @staticmethod
-    def _remove_owned_dest(dest: str, job_id: int) -> None:
-        marker = os.path.join(dest, f"{_MARKER_PREFIX}{job_id}")
-        if os.path.isdir(dest) and os.path.isfile(marker):
-            shutil.rmtree(dest, ignore_errors=True)
 
     def restore_version(self, version: int, dest_dir: str) -> RestoreResult:
         """便捷方法：受理 + 交付一次完成。"""
@@ -567,24 +668,43 @@ class SnapshotLibrary:
         )
 
     # ------------------------------------------------------------------ #
-    # 崩溃清理：把心跳过期的在途作业按孤儿处理，不留可见半成品
+    # 崩溃清理：把心跳过期的在途作业按孤儿处理
     # ------------------------------------------------------------------ #
 
-    def reap_stale_jobs(self, max_age: float | None = None) -> list[int]:
+    def reap_stale_jobs(
+        self,
+        max_age: float | None = None,
+        *,
+        lock_timeout: float | None = None,
+    ) -> list[int]:
         """清理心跳过期的在途作业（默认按 ``stale_age``）。
 
-        - 备份孤儿：标记失败、解除钉住，未提交清单天然不可见；
-        - 恢复孤儿：删除暂存目录，以及带本作业标记的交付目录（半成品）；
-        - 清理未完成的对象临时文件。
-        全程持排他锁，与一切搬运互斥。
+        对恢复孤儿区分两种现场（凭库内交付凭据
+        ``meta/restore-receipts/{job_id}.json`` + 成品目录对账）：
+
+        - **已交付**（发布改名已完成、作业尚未提交即被强杀）：凭据与目录
+          内容（路径/尺寸/SHA-256）一致 → 把作业对账为 ``committed``、解除
+          钉住，**保留成品目录**，作业状态与目录内容一致；
+        - **未交付**：删除本次暂存目录与凭据，作业标记 ``failed``。目标
+          ``detail`` 若已存在，只可能是用户/其他进程后来创建的同名目录
+          （发布走 NOREPLACE，本作业未成功改名就不会拥有它），**一律保留**。
+
+        备份/撤回/回收孤儿：标记失败、解除钉住（未提交清单天然不可见）；
+        最后清理未完成的对象临时文件。清理持排他锁，与一切搬运互斥；
+        ``lock_timeout`` 可缩短（启动清理用），抢不到锁时抛
+        :class:`LibraryBusy`，由调用方决定是否跳过本轮。
+
+        返回所有被处理的孤儿作业 id（含对账为已交付者）。
         """
         self._require_open()
         if max_age is None:
             max_age = self.stale_age
+        if lock_timeout is None:
+            lock_timeout = self._lock_timeout
         cutoff = time.time() - max_age
-        reaped: list[int] = []
+        processed: list[int] = []
 
-        with self._lock.exclusive(self._lock_timeout):
+        with self._lock.exclusive(lock_timeout):
             conn = self._new_conn()
             try:
                 rows = conn.execute(
@@ -595,21 +715,61 @@ class SnapshotLibrary:
                 for row in rows:
                     job = self._row_to_job(row)
                     if job.kind == "restore":
-                        stage = f"{job.detail}.snapshelf-stage-{job.id}"
-                        shutil.rmtree(stage, ignore_errors=True)
-                        self._remove_owned_dest(job.detail, job.id)
-                    conn.execute(
-                        "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
-                        (dbmod.now(), job.id),
-                    )
-                    conn.execute(
-                        "DELETE FROM job_pins WHERE job_id=?", (job.id,)
-                    )
-                    reaped.append(job.id)
+                        self._recover_stale_restore(conn, job)
+                    else:
+                        conn.execute(
+                            "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
+                            (dbmod.now(), job.id),
+                        )
+                        conn.execute(
+                            "DELETE FROM job_pins WHERE job_id=?", (job.id,)
+                        )
+                    processed.append(job.id)
                 storage.clean_tmp_objects(self.root)
+                delivery.clean_tmp_receipts(self.root)
             finally:
                 conn.close()
-        return reaped
+        return processed
+
+    def _recover_stale_restore(
+        self, conn: sqlite3.Connection, job: Job
+    ) -> str:
+        """处理一个过期恢复作业的现场，返回 ``'committed'`` 或 ``'failed'``。"""
+        dest = job.detail
+        stage = f"{dest}{_STAGE_SUFFIX}{job.id}"
+        receipt = delivery.read_receipt(self.root, job.id)
+
+        delivered = False
+        if receipt is not None and os.path.isdir(dest):
+            ok, _problems = delivery.verify_receipt(dest, receipt)
+            delivered = ok
+
+        if delivered:
+            # 成品已完整发布且与凭据一致：识别为已交付，保留目录与内容，
+            # 把作业结果（状态）与目录实际内容对齐。
+            shutil.rmtree(stage, ignore_errors=True)  # 正常发布后 stage 已改名消失
+            delivery.remove_receipt(self.root, job.id)
+            conn.execute(
+                "UPDATE jobs SET state='committed', heartbeat=? WHERE id=?",
+                (dbmod.now(), job.id),
+            )
+            conn.execute(
+                "DELETE FROM job_pins WHERE job_id=?", (job.id,)
+            )
+            return "committed"
+
+        # 未交付：只清理"本次暂存"和本作业凭据。dest 不在此删除——
+        # 它可能是强杀后用户创建的同名目录（哪怕为空），必须保留。
+        shutil.rmtree(stage, ignore_errors=True)
+        delivery.remove_receipt(self.root, job.id)
+        conn.execute(
+            "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
+            (dbmod.now(), job.id),
+        )
+        conn.execute(
+            "DELETE FROM job_pins WHERE job_id=?", (job.id,)
+        )
+        return "failed"
 
     # ------------------------------------------------------------------ #
     # 查询
