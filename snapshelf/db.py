@@ -79,6 +79,35 @@ CREATE TABLE IF NOT EXISTS job_pins (
     PRIMARY KEY (job_id, sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_pins_sha ON job_pins(sha256);
+
+-- 回收台账：每个回收作业对每个候选对象的处理账目，按 (作业, 对象) 唯一。
+--
+-- 状态机（每条目独立持久化，SIGKILL 也留痕）：
+--   pending     删除意图已落库（含删除前 stat 到的长度与文件身份），
+--               尚未确认 unlink；崩溃后由重开对账闭合；
+--   deleted     该作业确实删掉了载荷文件；size = 删除当时的文件长度，
+--               是释放字节的唯一计入来源；
+--   missing     处理到该对象时文件在处理前就已缺失；size 仅为登记长度；
+--   not_deleted 中断后对账确认原文件仍在（unlink 未发生），不计释放。
+--
+-- inode/mtime_ns 是删除前文件身份：崩溃后同路径若出现"身份不同"的文件，
+-- 说明原对象已被本作业删除、随后被另一个已开库进程用相同内容重新发布，
+-- 旧账仍记本作业 deleted，且新文件绝不能被对账误删。
+CREATE TABLE IF NOT EXISTS gc_deletions (
+    gc_job_id  INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    outcome    TEXT NOT NULL CHECK (
+        outcome IN ('pending', 'deleted', 'missing', 'not_deleted')
+    ),
+    size       INTEGER NOT NULL DEFAULT 0,
+    inode      INTEGER,
+    mtime_ns   INTEGER,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (gc_job_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_gc_deletions_job ON gc_deletions(gc_job_id);
+CREATE INDEX IF NOT EXISTS idx_gc_deletions_sha ON gc_deletions(sha256);
 """
 
 

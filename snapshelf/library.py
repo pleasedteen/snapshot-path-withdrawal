@@ -36,6 +36,8 @@ from .locking import LibraryLock
 from .models import (
     BackupResult,
     FileEntry,
+    GcJobReport,
+    GcObjectRecord,
     GcReport,
     Job,
     RestoreResult,
@@ -518,14 +520,48 @@ class SnapshotLibrary:
 
     # ------------------------------------------------------------------ #
     # 回收（排他；只释放"不可见且无在途钉住"的对象）
+    #
+    # 每个被处理的对象在 gc_deletions 台账里留一条按作业号归档的账目：
+    # 删除意图（含删除当时 stat 到的长度与文件身份）先于 unlink 落库，
+    # 因此即使进程在任意时刻被 SIGKILL，重开后也能凭台账补记已发生的
+    # 删除，且重复重开/查询不会重复计数。查询只读本表与 files 清单，
+    # 不扫描对象目录。
     # ------------------------------------------------------------------ #
 
-    def garbage_collect(self) -> GcReport:
+    def begin_gc(self) -> Job:
+        """受理一次回收并返回作业（作业号即后续查询凭据）。
+
+        受理先落库并提交；此时尚未计算可达集、未删除任何对象。
+        配合 :meth:`complete_gc` 可在"受理后、删除中"注入强杀夹具。
+        """
         self._require_open()
-        # 受理先落库，持锁前其他进程即可看到回收请求。
-        job_id, _ = self._create_job("gc")
+        job_id, ts = self._create_job("gc")
+        return Job(job_id, "gc", "accepted", None, "", ts, ts)
+
+    def complete_gc(
+        self,
+        job_id: int,
+        *,
+        on_object=None,
+    ) -> GcReport:
+        """执行已受理回收：计算可达集，逐对象删除并记账。
+
+        :param on_object: 可选回调 ``on_object(done, total, record)``，
+            每个候选对象处理完（台账已落终态）后调用，可用于进度展示或
+            强杀夹具在精确迭代点注入 SIGKILL。
+        """
+        self._require_open()
+        job = self._get_job(job_id)
+        if job.kind != "gc":
+            raise SnapShelfError(f"作业 {job_id} 不是回收作业")
+        if job.terminal:
+            raise SnapShelfError(f"回收作业 {job_id} 已终结（{job.state}）")
+
         with self._lock.exclusive(self._lock_timeout):
             conn = self._new_conn()
+            records: list[GcObjectRecord] = []
+            reachable_count = 0
+            pinned_count = 0
             try:
                 self._mark(conn, job_id, "running")
                 visible = {
@@ -537,20 +573,27 @@ class SnapshotLibrary:
                     for r in conn.execute(dbmod.REACHABLE_PINNED_SQL).fetchall()
                 }
                 reachable = visible | pinned
+                pinned_count = len(pinned)
+                reachable_count = len(reachable)
+                # 固定顺序，让台账与崩溃现场可复现、历史结果稳定。
                 all_objects = conn.execute(
-                    "SELECT sha256, size FROM objects"
+                    "SELECT sha256, size FROM objects ORDER BY sha256"
                 ).fetchall()
-                deleted = 0
-                freed = 0
-                for row in all_objects:
-                    if row["sha256"] in reachable:
-                        continue
-                    storage.remove_object(self.root, row["sha256"])
-                    conn.execute(
-                        "DELETE FROM objects WHERE sha256=?", (row["sha256"],)
+                candidates = [
+                    row for row in all_objects if row["sha256"] not in reachable
+                ]
+                total_candidates = len(candidates)
+                for done, row in enumerate(candidates, start=1):
+                    sha = row["sha256"]
+                    record = self._gc_process_object(
+                        conn, job_id, sha, int(row["size"] or 0)
                     )
-                    deleted += 1
-                    freed += row["size"]
+                    records.append(record)
+                    # 长回收期间持续续心跳，避免被重开清理误判为孤儿。
+                    self._heartbeat(conn, job_id)
+                    if on_object is not None:
+                        on_object(done, total_candidates, record)
+
                 conn.execute("BEGIN IMMEDIATE")
                 self._mark(conn, job_id, "committed")
                 conn.commit()
@@ -559,12 +602,310 @@ class SnapshotLibrary:
                 raise
             finally:
                 conn.close()
+
+        deleted = [r for r in records if r.outcome == "deleted"]
+        missing = [r for r in records if r.outcome == "missing"]
+        not_deleted = [r for r in records if r.outcome == "not_deleted"]
         return GcReport(
-            deleted_objects=deleted,
-            freed_bytes=freed,
-            live_jobs=len(pinned),
-            reachable_objects=len(reachable),
+            deleted_objects=len(deleted),
+            freed_bytes=sum(r.size for r in deleted),
+            live_jobs=pinned_count,
+            reachable_objects=reachable_count,
+            job_id=job_id,
+            missing_objects=len(missing),
+            not_deleted_objects=len(not_deleted),
+            records=tuple(records),
         )
+
+    def garbage_collect(self, *, on_object=None) -> GcReport:
+        """便捷方法：受理 + 执行一次回收，返回带作业号与逐对象账目的报告。
+
+        ``on_object`` 透传给 :meth:`complete_gc` 的逐对象进度回调。
+        """
+        job = self.begin_gc()
+        return self.complete_gc(job.id, on_object=on_object)
+
+    def _gc_process_object(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        sha: str,
+        catalog_size: int,
+    ) -> GcObjectRecord:
+        """处理单个候选对象：stat -> 写 pending 意图 -> unlink -> 落终态。
+
+        每一步台账写入都自动提交（连接为 autocommit），SIGKILL 后
+        至多留下一条 ``pending``，由 :meth:`_reconcile_gc_job` 闭合。
+        """
+        path = storage.object_abs_path(self.root, sha)
+        ts = dbmod.now()
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            # 处理前文件就已缺失：与"实际删除"严格区分，不产生释放字节。
+            conn.execute(
+                "INSERT INTO gc_deletions(gc_job_id, sha256, outcome, size,"
+                " inode, mtime_ns, created_at, updated_at)"
+                " VALUES(?,?, 'missing', ?, NULL, NULL, ?, ?)"
+                " ON CONFLICT(gc_job_id, sha256) DO UPDATE SET"
+                " outcome='missing', size=excluded.size,"
+                " inode=NULL, mtime_ns=NULL, updated_at=excluded.updated_at",
+                (job_id, sha, catalog_size, ts, ts),
+            )
+            # 台账登记行已过期（文件早已不在），顺手清掉目录登记。
+            conn.execute("DELETE FROM objects WHERE sha256=?", (sha,))
+            return GcObjectRecord(sha256=sha, outcome="missing", size=catalog_size)
+
+        # 实际存在：以删除"当时"stat 到的长度与文件身份作为账目依据。
+        size = int(st.st_size)
+        conn.execute(
+            "INSERT INTO gc_deletions(gc_job_id, sha256, outcome, size,"
+            " inode, mtime_ns, created_at, updated_at)"
+            " VALUES(?,?, 'pending', ?, ?, ?, ?, ?)"
+            " ON CONFLICT(gc_job_id, sha256) DO UPDATE SET"
+            " outcome='pending', size=excluded.size,"
+            " inode=excluded.inode, mtime_ns=excluded.mtime_ns,"
+            " updated_at=excluded.updated_at",
+            (job_id, sha, size, st.st_ino, st.st_mtime_ns, ts, ts),
+        )
+
+        # 真正的删除动作。unlink 是原子系统调用；它与终态落库之间的窗口
+        # （含进程在此刻被 SIGKILL）由重开对账凭 pending 意图闭合。
+        os.unlink(path)
+
+        # 先清对象登记行，再把台账置为 deleted；两步之间崩溃同样可对账。
+        conn.execute("DELETE FROM objects WHERE sha256=?", (sha,))
+        conn.execute(
+            "UPDATE gc_deletions SET outcome='deleted', size=?, updated_at=?"
+            " WHERE gc_job_id=? AND sha256=?",
+            (size, dbmod.now(), job_id, sha),
+        )
+        return GcObjectRecord(
+            sha256=sha,
+            outcome="deleted",
+            size=size,
+            inode=st.st_ino,
+            mtime_ns=st.st_mtime_ns,
+        )
+
+    def _reconcile_gc_job(
+        self, conn: sqlite3.Connection, job: Job
+    ) -> list[GcObjectRecord]:
+        """闭合一个中断回收作业遗留的 ``pending`` 台账条目（幂等）。
+
+        判定规则只依赖台账里删除前记录的文件身份与当前路径状态：
+
+        * 路径已不存在            -> 本作业的 unlink 已发生，补记 ``deleted``，
+          字节取删除前测量的当时长度；
+        * 路径存在且 inode/mtime 与意图一致 -> 原文件从未被 unlink，
+          记 ``not_deleted``，不计释放；
+        * 路径存在但身份不同      -> 原对象已被本作业删除，同哈希内容被另一个
+          已开库进程重新发布（内容寻址下同路径同哈希）；旧账仍记
+          ``deleted``，且新文件/新登记行绝不触碰。
+
+        已终态的条目（deleted/missing/not_deleted）一律不再改写，
+        因此反复重开、反复对账都不会重复计数。
+        """
+        rows = conn.execute(
+            "SELECT sha256, outcome, size, inode, mtime_ns"
+            " FROM gc_deletions WHERE gc_job_id=? ORDER BY sha256",
+            (job.id,),
+        ).fetchall()
+        resolved: list[GcObjectRecord] = []
+        now = dbmod.now()
+        for row in rows:
+            if row["outcome"] != "pending":
+                continue
+            sha = row["sha256"]
+            recorded_size = int(row["size"] or 0)
+            path = storage.object_abs_path(self.root, sha)
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                outcome = "deleted"
+            else:
+                same_identity = (
+                    row["inode"] is not None
+                    and row["mtime_ns"] is not None
+                    and st.st_ino == row["inode"]
+                    and st.st_mtime_ns == row["mtime_ns"]
+                )
+                outcome = "not_deleted" if same_identity else "deleted"
+
+            conn.execute(
+                "UPDATE gc_deletions SET outcome=?, size=?, updated_at=?"
+                " WHERE gc_job_id=? AND sha256=?",
+                (outcome, recorded_size, now, job.id, sha),
+            )
+            if outcome == "deleted":
+                # 路径确实没了才清残留登记行；若已被新备份重新发布，
+                # objects 行属于新备份，必须保留。
+                if not os.path.exists(path):
+                    conn.execute(
+                        "DELETE FROM objects WHERE sha256=?", (sha,)
+                    )
+            resolved.append(
+                GcObjectRecord(
+                    sha256=sha,
+                    outcome=outcome,
+                    size=recorded_size,
+                    inode=row["inode"],
+                    mtime_ns=row["mtime_ns"],
+                )
+            )
+        return resolved
+
+    def reconcile_gc_jobs(self, max_age: float | None = None) -> list[int]:
+        """显式对账心跳过期的在途回收作业，返回被对账的作业号。
+
+        重开库时 :meth:`reap_stale_jobs` 已自动调用同一逻辑；本方法供
+        值班流程或测试在不重开实例时手动补记。幂等：已终结作业不再处理。
+        """
+        self._require_open()
+        if max_age is None:
+            max_age = self.stale_age
+        cutoff = time.time() - max_age
+        reconciled: list[int] = []
+        with self._lock.exclusive(self._lock_timeout):
+            conn = self._new_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE kind='gc' AND"
+                    " state IN ('accepted','running') AND heartbeat < ?"
+                    " ORDER BY id",
+                    (cutoff,),
+                ).fetchall()
+                for row in rows:
+                    job = self._row_to_job(row)
+                    self._reconcile_gc_job(conn, job)
+                    conn.execute(
+                        "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
+                        (dbmod.now(), job.id),
+                    )
+                    conn.execute(
+                        "DELETE FROM job_pins WHERE job_id=?", (job.id,)
+                    )
+                    reconciled.append(job.id)
+            finally:
+                conn.close()
+        return reconciled
+
+    def _gc_records_for_job(
+        self, conn: sqlite3.Connection, job_id: int
+    ) -> tuple[GcObjectRecord, ...]:
+        """从台账读取一个回收作业的全部对象条目（纯 SQL，不碰文件系统）。"""
+        rows = conn.execute(
+            "SELECT sha256, outcome, size, inode, mtime_ns"
+            " FROM gc_deletions WHERE gc_job_id=? ORDER BY sha256",
+            (job_id,),
+        ).fetchall()
+        shas = [r["sha256"] for r in rows]
+        paths_by_sha: dict[str, list[str]] = {}
+        for i in range(0, len(shas), 500):
+            batch = shas[i : i + 500]
+            sql = (
+                "SELECT DISTINCT sha256, relpath FROM files"
+                " WHERE sha256 IN (" + dbmod.placeholders(len(batch)) + ")"
+                " ORDER BY relpath"
+            )
+            for pr in conn.execute(sql, batch).fetchall():
+                paths_by_sha.setdefault(pr["sha256"], []).append(pr["relpath"])
+        return tuple(
+            GcObjectRecord(
+                sha256=r["sha256"],
+                outcome=r["outcome"],
+                size=int(r["size"] or 0),
+                inode=r["inode"],
+                mtime_ns=r["mtime_ns"],
+                relpaths=tuple(paths_by_sha.get(r["sha256"], ())),
+            )
+            for r in rows
+        )
+
+    def get_gc_report(self, job_id: int) -> GcJobReport:
+        """按**已有作业号**查询一次回收的账目（正常完成与被强杀中断皆可）。
+
+        返回的 :class:`GcJobReport` 完全由 SQLite 台账构成：区分
+        ``deleted``（实际删除，字节按删除当时文件长度）与
+        ``missing``（处理前就缺失）等类别；查询不扫描对象目录，
+        历史结果稳定，可反复查询。
+        """
+        self._require_open()
+        conn = self._new_conn()
+        try:
+            job_row = conn.execute(
+                "SELECT * FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job_row is None:
+                raise SnapShelfError(f"作业不存在: {job_id}")
+            if job_row["kind"] != "gc":
+                raise SnapShelfError(
+                    f"作业 {job_id} 不是回收作业（kind={job_row['kind']}）"
+                )
+            records = self._gc_records_for_job(conn, job_id)
+        finally:
+            conn.close()
+
+        deleted = tuple(r for r in records if r.outcome == "deleted")
+        missing = tuple(r for r in records if r.outcome == "missing")
+        not_deleted = tuple(r for r in records if r.outcome == "not_deleted")
+        pending = tuple(r for r in records if r.outcome == "pending")
+        return GcJobReport(
+            job_id=job_id,
+            state=job_row["state"],
+            deleted_objects=len(deleted),
+            missing_objects=len(missing),
+            not_deleted_objects=len(not_deleted),
+            pending_objects=len(pending),
+            freed_bytes=sum(r.size for r in deleted),
+            deleted=deleted,
+            missing=missing,
+            not_deleted=not_deleted,
+            pending=pending,
+            created_at=job_row["created_at"],
+            heartbeat=job_row["heartbeat"],
+        )
+
+    #: 语义别名，便于按"回收作业报告"直觉调用。
+    gc_report = get_gc_report
+    get_gc_job_report = get_gc_report
+    gc_job_report = get_gc_report
+
+    def list_gc_reports(self) -> list[GcJobReport]:
+        """列出所有回收作业（含已完成与中断后已对账的）的稳定账目。"""
+        self._require_open()
+        conn = self._new_conn()
+        try:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM jobs WHERE kind='gc' ORDER BY id"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        return [self.get_gc_report(job_id) for job_id in ids]
+
+    def list_gc_objects(self, job_id: int) -> list[GcObjectRecord]:
+        """列出某个回收作业台账中的全部对象条目（含各类 outcome）。"""
+        self._require_open()
+        conn = self._new_conn()
+        try:
+            kind_row = conn.execute(
+                "SELECT kind FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if kind_row is None:
+                raise SnapShelfError(f"作业不存在: {job_id}")
+            if kind_row["kind"] != "gc":
+                raise SnapShelfError(
+                    f"作业 {job_id} 不是回收作业（kind={kind_row['kind']}）"
+                )
+            return list(self._gc_records_for_job(conn, job_id))
+        finally:
+            conn.close()
+
+    #: 直觉别名：按作业号取回收对象记录。
+    list_gc_records = list_gc_objects
 
     # ------------------------------------------------------------------ #
     # 崩溃清理：把心跳过期的在途作业按孤儿处理，不留可见半成品
@@ -575,6 +916,8 @@ class SnapshotLibrary:
 
         - 备份孤儿：标记失败、解除钉住，未提交清单天然不可见；
         - 恢复孤儿：删除暂存目录，以及带本作业标记的交付目录（半成品）；
+        - 回收孤儿：把 ``gc_deletions`` 中遗留的 pending 意图对账闭合，
+          补记强杀前已发生的删除（幂等，不重复计数）；
         - 清理未完成的对象临时文件。
         全程持排他锁，与一切搬运互斥。
         """
@@ -598,6 +941,9 @@ class SnapshotLibrary:
                         stage = f"{job.detail}.snapshelf-stage-{job.id}"
                         shutil.rmtree(stage, ignore_errors=True)
                         self._remove_owned_dest(job.detail, job.id)
+                    elif job.kind == "gc":
+                        # 补记中断回收在被杀前已发生的删除，闭合 pending 台账。
+                        self._reconcile_gc_job(conn, job)
                     conn.execute(
                         "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
                         (dbmod.now(), job.id),
@@ -606,6 +952,59 @@ class SnapshotLibrary:
                         "DELETE FROM job_pins WHERE job_id=?", (job.id,)
                     )
                     reaped.append(job.id)
+
+                # 额外兜底：仍带 pending 台账条目的回收作业，其删除循环在
+                # 整个执行期间持有本排他锁；我们能拿到锁，说明那个回收进程
+                # 已正常结束（条目应已终态）或被强杀。因此即使心跳尚未超过
+                # stale_age（例如强杀后立刻以默认阈值重开），也要闭合 pending
+                # 账目并把作业终结为 failed，保证"重开后补记中断前删除"
+                # 不依赖等待孤儿超时。已在上面过期循环中处理过的作业不会再
+                # 出现在这里（其 pending 已闭合、状态已是 failed）。
+                pending_jobs = conn.execute(
+                    "SELECT DISTINCT j.* FROM jobs j"
+                    " JOIN gc_deletions g ON g.gc_job_id = j.id"
+                    " WHERE g.outcome='pending'"
+                    " AND j.state IN ('accepted','running') ORDER BY j.id"
+                ).fetchall()
+                for prow in pending_jobs:
+                    pjob = self._row_to_job(prow)
+                    self._reconcile_gc_job(conn, pjob)
+                    # 带 pending 条目的回收一定身处持排他锁的删除循环中；
+                    # 本进程此刻已拿到排他锁，说明那个回收进程已死或已结束，
+                    # 可直接把作业终结为 failed（不依赖 stale_age 等待）。
+                    conn.execute(
+                        "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
+                        (dbmod.now(), pjob.id),
+                    )
+                    conn.execute(
+                        "DELETE FROM job_pins WHERE job_id=?", (pjob.id,)
+                    )
+                    if pjob.id not in reaped:
+                        reaped.append(pjob.id)
+
+                # 再兜底：所有仍处于 running 的回收作业。complete_gc 是在拿到
+                # 排他锁之后才把作业置为 running，且删除循环全程持有该锁；
+                # 本清理此刻已持有排他锁，说明这些 running 回收在任何进程中
+                # 都已不在执行（正常结束会提交为 committed，异常会置 failed）。
+                # 因此即使心跳很新（强杀后立刻以默认 stale_age 重开、未等待
+                # 孤儿超时），也直接对账并终结为 failed，补记账目。
+                running_gcs = conn.execute(
+                    "SELECT * FROM jobs WHERE kind='gc' AND state='running'"
+                    " ORDER BY id"
+                ).fetchall()
+                for row in running_gcs:
+                    job = self._row_to_job(row)
+                    self._reconcile_gc_job(conn, job)
+                    conn.execute(
+                        "UPDATE jobs SET state='failed', heartbeat=? WHERE id=?",
+                        (dbmod.now(), job.id),
+                    )
+                    conn.execute(
+                        "DELETE FROM job_pins WHERE job_id=?", (job.id,)
+                    )
+                    if job.id not in reaped:
+                        reaped.append(job.id)
+
                 storage.clean_tmp_objects(self.root)
             finally:
                 conn.close()

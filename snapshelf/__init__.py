@@ -11,6 +11,8 @@ from .errors import (
 from .models import (
     BackupResult,
     FileEntry,
+    GcJobReport,
+    GcObjectRecord,
     GcReport,
     Job,
     RestoreResult,
@@ -33,5 +35,7 @@ __all__ = [
     "FileEntry",
     "WithdrawalInfo",
     "GcReport",
+    "GcJobReport",
+    "GcObjectRecord",
     "Job",
 ]

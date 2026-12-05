@@ -73,7 +73,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_withdraw.add_argument("--path", required=True)
 
     sub.add_parser("withdrawals", help="列出撤回记录")
-    sub.add_parser("gc", help="回收不可见且无在途引用的有效载荷")
+    p_gc = sub.add_parser("gc", help="回收不可见且无在途引用的有效载荷")
+    p_gc.add_argument(
+        "--job",
+        type=int,
+        default=None,
+        help="复用已受理的回收作业号（配合两阶段 begin_gc 夹具/流程）",
+    )
+    sub.add_parser("gc-jobs", help="列出所有回收作业及其逐对象账目摘要")
+    p_gc_show = sub.add_parser(
+        "gc-show",
+        aliases=["gc-report"],
+        help="按回收作业号查询实际删除/处理前缺失的对象与释放字节",
+    )
+    p_gc_show.add_argument("--job", type=int, required=True, help="回收作业号")
     sub.add_parser("jobs", help="列出作业（含在途/已终结）")
     return parser
 
@@ -143,13 +156,56 @@ def _dispatch(lib: SnapshotLibrary, args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "gc":
-        report = lib.garbage_collect()
+        if getattr(args, "job", None) is not None:
+            report = lib.complete_gc(args.job)
+        else:
+            report = lib.garbage_collect()
         print(
-            f"回收完成：删除 {report.deleted_objects} 个对象，"
+            f"回收完成（作业 #{report.job_id}）：删除 {report.deleted_objects} 个对象，"
             f"释放 {_human_size(report.freed_bytes)}，"
+            f"处理前已缺失 {report.missing_objects} 个，"
+            f"中断未删 {report.not_deleted_objects} 个，"
             f"保留可达对象 {report.reachable_objects} 个"
             f"（在途作业 {report.live_jobs} 个）"
         )
+        print(f"  按作业号查询账目：python3 -m snapshelf.cli --lib {args.lib} gc-show --job {report.job_id}")
+        return 0
+
+    if cmd in ("gc-jobs", "gc-job-list"):
+        reports = lib.list_gc_reports()
+        if not reports:
+            print("（暂无回收作业）")
+        for r in reports:
+            print(
+                f"#{r.job_id:<5} {r.state:<10} 删除 {r.deleted_objects} / "
+                f"缺失 {r.missing_objects} / 未删 {r.not_deleted_objects}"
+                f"  释放 {_human_size(r.freed_bytes)}  {_fmt_ts(r.created_at)}"
+            )
+        return 0
+
+    if cmd in ("gc-show", "gc-report"):
+        report = lib.get_gc_report(args.job)
+        print(
+            f"回收作业 #{report.job_id} 状态={report.state}  "
+            f"实际删除 {report.deleted_objects} 个 / "
+            f"处理前缺失 {report.missing_objects} 个 / "
+            f"中断未删 {report.not_deleted_objects} 个 / "
+            f"在途意图 {report.pending_objects} 个"
+        )
+        print(f"释放字节（仅按实际删除文件当时长度）：{report.freed_bytes} B")
+        for rec in report.deleted:
+            paths = ",".join(rec.relpaths) if rec.relpaths else "-"
+            print(f"  [删除] {rec.sha256[:16]}…  {rec.size}B  引用路径: {paths}")
+        for rec in report.missing:
+            paths = ",".join(rec.relpaths) if rec.relpaths else "-"
+            print(
+                f"  [缺失] {rec.sha256[:16]}…  登记 {rec.size}B"
+                f"（处理前即不存在，不计释放）  引用路径: {paths}"
+            )
+        for rec in report.not_deleted:
+            print(f"  [未删] {rec.sha256[:16]}…  {rec.size}B（中断时 unlink 未发生）")
+        for rec in report.pending:
+            print(f"  [在途] {rec.sha256[:16]}…  {rec.size}B（尚未对账闭合）")
         return 0
 
     if cmd == "jobs":
