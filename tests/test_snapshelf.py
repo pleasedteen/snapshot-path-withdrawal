@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
 import shutil
@@ -23,7 +24,7 @@ from snapshelf import (
     SnapShelfError,
 )
 from snapshelf.paths import object_relpath
-from snapshelf.storage import object_abs_path
+from snapshelf.storage import object_abs_path, verify_object
 
 from tests import _workers
 
@@ -37,6 +38,55 @@ def write_file(path: str, content: bytes) -> None:
 def read_file(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
+
+
+def wait_for_file(path: str, timeout: float = 20.0) -> bool:
+    """轮询等待同步文件出现（多进程交错用例的就绪/放行信号）。"""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def corrupt_same_length_object(obj_path: str, good: bytes, xor: int = 0x5A) -> bytes:
+    """用等长异或字节覆写对象，模拟尺寸不变、哈希不符的位损坏。"""
+
+    bad = bytes(b ^ xor for b in good)
+    assert len(bad) == len(good) and bad != good
+    write_file(obj_path, bad)
+    return bad
+
+
+class HashReadMeter:
+    """包装 ``snapshelf.storage.hash_file``，记录每个对象被实际读取的字节量。
+
+    库代码通过 storage 模块全局名调用 ``hash_file`` / ``verify_object``，
+    因此替换模块属性即可在同进程内计量真实读取量，用完恢复。
+    """
+
+    def __init__(self) -> None:
+        from snapshelf import storage as storage_mod
+
+        self.storage = storage_mod
+        self.calls: list[tuple[str, int]] = []
+        self._orig = storage_mod.hash_file
+
+        def counting_hash(path: str):
+            digest, size = self._orig(path)
+            self.calls.append((os.path.abspath(path), size))
+            return digest, size
+
+        storage_mod.hash_file = counting_hash
+
+    def close(self) -> None:
+        self.storage.hash_file = self._orig
+
+    def bytes_read_for(self, target: str) -> int:
+        target = os.path.abspath(target)
+        return sum(size for path, size in self.calls if path == target)
 
 
 def make_tree(root: str, files: dict[str, bytes]) -> None:
@@ -615,6 +665,349 @@ class SnapShelfTestCase(unittest.TestCase):
                 )
             )
         )
+
+    # -------------------------------------------------------------- #
+    # 11. 损坏裁决持久化：报坏后重开库直接拒绝，不再读坏载荷
+    # -------------------------------------------------------------- #
+    def _object_verdict(self, sha256: str) -> tuple:
+        conn = sqlite3.connect(os.path.join(self.libdir, "meta", "snapshots.db"))
+        try:
+            return conn.execute(
+                "SELECT corrupt, corrupt_reason FROM objects WHERE sha256=?",
+                (sha256,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    def test_reported_corruption_fast_rejects_after_reopen_without_reading(self) -> None:
+        good = b"FAST-REJECT-PAYLOAD-" * 3000
+        make_tree(self.src, {"design/logo.png": good, "keep.txt": b"keep-bytes"})
+        self.lib.backup_directory(self.src)  # v1
+        logo = next(f for f in self.lib.list_files(1) if f.relpath == "design/logo.png")
+        obj_path = object_abs_path(self.libdir, logo.sha256)
+        corrupt_same_length_object(obj_path, good)
+
+        # 第一次恢复交付前核验实际字节，发现损坏并把裁决落库。
+        first_dest = os.path.join(self.tmp, "bad-first")
+        with self.assertRaises(PayloadCorrupted) as ctx:
+            self.lib.restore_version(1, first_dest)
+        self.assertEqual(
+            {item[0] for item in ctx.exception.corrupted}, {"design/logo.png"}
+        )
+        self.assertFalse(os.path.exists(first_dest))
+        verdict = self._object_verdict(logo.sha256)
+        self.assertEqual(verdict[0], 1)
+        self.assertTrue(verdict[1])  # 原因一并持久化
+
+        # 重开库（新实例）+ 读取计量：已报坏对象必须被直接拒绝、零读取。
+        self.lib.close()
+        meter = HashReadMeter()
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        try:
+            meter.calls.clear()
+            reopen_dest = os.path.join(self.tmp, "bad-reopen")
+            with self.assertRaises(PayloadCorrupted) as ctx2:
+                lib2.restore_version(1, reopen_dest)
+            self.assertIn(
+                "design/logo.png",
+                {item[0] for item in ctx2.exception.corrupted},
+            )
+            self.assertFalse(os.path.exists(reopen_dest))
+            self.assertEqual(
+                meter.bytes_read_for(obj_path),
+                0,
+                "库内已裁决损坏后，重开恢复不得再读取坏载荷的任何字节",
+            )
+            # 同版本未损坏的 keep.txt 仍会真实核验（计量能观测到实际读取）。
+            keep_sha = next(
+                f for f in lib2.list_files(1) if f.relpath == "keep.txt"
+            ).sha256
+            keep_obj = object_abs_path(self.libdir, keep_sha)
+            self.assertGreater(meter.bytes_read_for(keep_obj), 0)
+
+            # 完全不引用坏哈希的新版本照常备份、恢复。
+            safe_src = os.path.join(self.tmp, "safe-src")
+            make_tree(safe_src, {"only/ok.bin": b"OK-CONTENT"})
+            safe_version = lib2.backup_directory(safe_src).version
+            ok_dest = os.path.join(self.tmp, "safe-restore")
+            result = lib2.restore_version(safe_version, ok_dest)
+            self.assertEqual(tree_data(ok_dest), {"only/ok.bin": b"OK-CONTENT"})
+            self.assertEqual(result.delivered_files, 1)
+        finally:
+            lib2.close()
+            meter.close()
+
+    def test_reopen_in_fresh_process_fast_rejects_with_zero_bad_reads(self) -> None:
+        good = b"SPAWN-READ-METER-" * 4000
+        make_tree(self.src, {"a/logo.png": good})
+        self.lib.backup_directory(self.src)  # v1
+        logo = next(f for f in self.lib.list_files(1) if f.relpath == "a/logo.png")
+        obj_path = object_abs_path(self.libdir, logo.sha256)
+        corrupt_same_length_object(obj_path, good)
+        with self.assertRaises(PayloadCorrupted):
+            self.lib.restore_version(1, os.path.join(self.tmp, "pre-report"))
+
+        # 全新 spawn 进程重开库，内部计量实际读取量。
+        result_file = os.path.join(self.tmp, "reads-result.json")
+        dest = os.path.join(self.tmp, "spawn-bad-dest")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.reopen_restore_count_reads,
+            args=(self.libdir, 1, dest, obj_path, result_file),
+        )
+        p.start()
+        self.assertTrue(wait_for_file(result_file, 20), "读计量 worker 未产出结果")
+        p.join(20)
+        self.assertEqual(p.exitcode, 0)
+        with open(result_file, encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertEqual(report["outcome"], "PayloadCorrupted")
+        self.assertEqual(report["bad_read_bytes"], 0, "新进程重开后不得读坏载荷")
+        self.assertFalse(os.path.exists(dest))
+
+    # -------------------------------------------------------------- #
+    # 12. 正常备份自愈未上报损坏：历史版本恢复 + 版本/撤回边界不变
+    # -------------------------------------------------------------- #
+    def test_backup_repairs_unreported_corruption_history_and_boundaries(self) -> None:
+        good = b"UNREPORTED-REPAIR-" * 8000
+        rel = "design/logo.png"
+        make_tree(self.src, {rel: good, "notes.txt": b"notes"})
+        r1 = self.lib.backup_directory(self.src)  # v1
+        logo = next(f for f in self.lib.list_files(r1.version) if f.relpath == rel)
+        sha = logo.sha256
+        obj_path = object_abs_path(self.libdir, sha)
+
+        # 等长覆写造成哈希不符，但不跑恢复、不写裁决 -> 未上报损坏。
+        corrupt_same_length_object(obj_path, good)
+        self.assertEqual(self._object_verdict(sha)[0], 0)
+        self.assertIsNotNone(verify_object(self.libdir, sha, len(good)))
+
+        # 用同内容完好素材走正常备份：必须发现并修好。
+        r2 = self.lib.backup_directory(self.src)  # v2
+        self.assertEqual(r2.version, r1.version + 1)  # 版本号继续递增
+        self.assertEqual(self._object_verdict(sha)[0], 0)
+        self.assertEqual(read_file(obj_path), good)
+        shard = os.path.join(self.libdir, "objects", sha[:2])
+        official = [n for n in os.listdir(shard) if not n.startswith(".tmp-")]
+        self.assertEqual(official, [sha])  # 同内容只保留一份正式有效载荷
+
+        # 引用同一哈希的历史版本（v1/v2）都能恢复出实际完好字节。
+        for version in (r1.version, r2.version):
+            dest = os.path.join(self.tmp, f"repair-hist-{version}")
+            self.lib.restore_version(version, dest)
+            self.assertEqual(read_file(os.path.join(dest, rel)), good)
+
+        # 撤回边界沿用现有整数序号规则：撤回对撤回前受理的 v1/v2 生效。
+        w = self.lib.withdraw(rel)
+        self.assertGreater(w.seq, r2.job.id)
+        self.assertEqual(
+            {f.relpath for f in self.lib.list_files(r1.version)}, {"notes.txt"}
+        )
+        dest_w = os.path.join(self.tmp, "after-withdraw")
+        self.lib.restore_version(r1.version, dest_w)
+        self.assertEqual(tree_data(dest_w), {"notes.txt": b"notes"})
+
+        # 撤回后同路径修订件走正常备份：新版本可见，版本号不回退。
+        write_file(os.path.join(self.src, rel), b"REVISED-LOGO")
+        r3 = self.lib.backup_directory(self.src)  # v3
+        self.assertEqual(r3.version, 3)
+        self.assertIn(
+            rel, {f.relpath for f in self.lib.list_files(r3.version)}
+        )
+        dest3 = os.path.join(self.tmp, "revised")
+        self.lib.restore_version(r3.version, dest3)
+        self.assertEqual(read_file(os.path.join(dest3, rel)), b"REVISED-LOGO")
+        self.assertEqual([v.version for v in self.lib.list_versions()], [1, 2, 3])
+
+    # -------------------------------------------------------------- #
+    # 13. 进程交错：恢复读到坏副本后暂停，修复先完成；迟到坏结果不毒化后续
+    # -------------------------------------------------------------- #
+    def test_late_corruption_report_after_repair_does_not_poison_restore(self) -> None:
+        good = b"INTERLEAVE-REPAIR-" * 12000
+        rel = "design/logo.png"
+        make_tree(self.src, {rel: good, "keep.txt": b"keep"})
+        v1 = self.lib.backup_directory(self.src).version
+        logo = next(f for f in self.lib.list_files(v1) if f.relpath == rel)
+        sha = logo.sha256
+        obj_path = object_abs_path(self.libdir, sha)
+        corrupt_same_length_object(obj_path, good)  # 未上报
+        self.assertEqual(self._object_verdict(sha)[0], 0)
+
+        ready = os.path.join(self.tmp, "il-ready")
+        proceed = os.path.join(self.tmp, "il-proceed")
+        result_file = os.path.join(self.tmp, "il-result")
+        child_dest = os.path.join(self.tmp, "il-child-dest")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.restore_read_then_pause_for_repair,
+            args=(self.libdir, v1, child_dest, ready, proceed, result_file),
+        )
+        p.start()
+        # 子恢复已真实读完坏副本并停在核验返回前。
+        self.assertTrue(wait_for_file(ready, 20), "交错恢复未在读完坏副本后报到")
+        ready_text = read_file(ready).decode("utf-8", "replace")
+        self.assertIn(sha[:12], ready_text)
+        self.assertIn("损坏", ready_text)
+
+        # 修复必须能先完成：主进程用同内容完好素材走正常备份。
+        self.lib.backup_directory(self.src)
+        self.assertEqual(self._object_verdict(sha)[0], 0)
+        self.assertEqual(read_file(obj_path), good)
+
+        # 放行暂停的旧恢复：它的迟到坏结果只影响它自己。
+        write_file(proceed, b"go")
+        p.join(30)
+        self.assertEqual(p.exitcode, 0, "交错 worker 不应异常退出")
+        self.assertTrue(wait_for_file(result_file, 10))
+        outcome = read_file(result_file).decode("utf-8")
+        self.assertTrue(outcome.startswith("PayloadCorrupted"), outcome)
+        self.assertIn(rel, outcome)
+        self.assertFalse(os.path.exists(child_dest), "读到旧坏副本的恢复不得交付")
+
+        # 迟到裁决没有翻案：重开库后，引用同一哈希的历史版本照常恢复。
+        self.lib.close()
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        try:
+            final_dest = os.path.join(self.tmp, "il-final")
+            result = lib2.restore_version(v1, final_dest)
+            self.assertEqual(read_file(os.path.join(final_dest, rel)), good)
+            self.assertEqual(
+                read_file(os.path.join(final_dest, "keep.txt")), b"keep"
+            )
+            self.assertEqual(result.delivered_files, 2)
+            self.assertEqual(self._object_verdict(sha)[0], 0)
+        finally:
+            lib2.close()
+
+    # -------------------------------------------------------------- #
+    # 14. 修复中途强杀（替换前）：重开仍坏 -> 按素材相对路径报错
+    # -------------------------------------------------------------- #
+    def test_kill_during_repair_before_replace_reopen_still_reports_relpath(self) -> None:
+        good = b"KILL-BEFORE-REPLACE-" * 8000
+        rel = "design/logo.png"
+        make_tree(self.src, {rel: good, "keep.txt": b"keep"})
+        v1 = self.lib.backup_directory(self.src).version
+
+        # 一个完全不引用坏对象的版本（独立素材目录）。
+        safe_src = os.path.join(self.tmp, "safe-src-before")
+        make_tree(safe_src, {"free.bin": b"FREE-BYTES"})
+        v2 = self.lib.backup_directory(safe_src).version
+
+        logo = next(f for f in self.lib.list_files(v1) if f.relpath == rel)
+        sha = logo.sha256
+        obj_path = object_abs_path(self.libdir, sha)
+        corrupt_same_length_object(obj_path, good)  # 未上报
+        self.assertEqual(self._object_verdict(sha)[0], 0)
+
+        repair_src = os.path.join(self.tmp, "repair-src-before")
+        make_tree(repair_src, {rel: good})
+
+        ready = os.path.join(self.tmp, "kill-before-ready")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.repair_backup_kill_at,
+            args=(self.libdir, repair_src, ready, "before_replace", sha),
+        )
+        p.start()
+        self.assertTrue(wait_for_file(ready, 20))
+        p.join(15)
+        self.assertNotEqual(p.exitcode, 0)  # 硬退出，模拟 SIGKILL
+
+        # 故意留一个发布中途的 tmp 孤儿，验证重开清理。
+        stray = os.path.join(os.path.dirname(obj_path), ".tmp-stray-orphan")
+        write_file(stray, b"partial-temp")
+        time.sleep(0.8)  # 超过测试用孤儿阈值，让重开清理判定。
+
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        try:
+            self.assertFalse(os.path.exists(stray), "重开必须清理未完成的 .tmp 对象")
+            self.assertEqual(lib2.list_jobs(include_terminal=False), [])
+            self.assertTrue(
+                any(
+                    j.kind == "backup" and j.state == "failed"
+                    for j in lib2.list_jobs()
+                )
+            )
+            # 正式坏副本原样保留，实际字节核验仍失败。
+            self.assertIsNotNone(verify_object(self.libdir, sha, len(good)))
+
+            bad_dest = os.path.join(self.tmp, "kill-before-restore")
+            with self.assertRaises(PayloadCorrupted) as ctx2:
+                lib2.restore_version(v1, bad_dest)
+            self.assertEqual(
+                {item[0] for item in ctx2.exception.corrupted}, {rel}
+            )  # 按素材相对路径报错
+            self.assertFalse(os.path.exists(bad_dest), "不交付半成品")
+            self.assertEqual(self._object_verdict(sha)[0], 1)
+
+            # 没引用坏载荷的版本照常恢复。
+            ok_dest = os.path.join(self.tmp, "kill-before-safe")
+            result = lib2.restore_version(v2, ok_dest)
+            self.assertEqual(tree_data(ok_dest), {"free.bin": b"FREE-BYTES"})
+            self.assertEqual(result.delivered_files, 1)
+        finally:
+            lib2.close()
+
+    # -------------------------------------------------------------- #
+    # 15. 修复中途强杀（原子替换后、提交前）：正式载荷完好 -> 照常恢复
+    # -------------------------------------------------------------- #
+    def test_kill_during_repair_after_replace_reopen_restores_history(self) -> None:
+        good = b"KILL-AFTER-REPLACE-" * 8000
+        rel = "design/logo.png"
+        make_tree(self.src, {rel: good, "keep.txt": b"keep"})
+        v1 = self.lib.backup_directory(self.src).version
+
+        safe_src = os.path.join(self.tmp, "safe-src-after")
+        make_tree(safe_src, {"free.bin": b"FREE-BYTES-2"})
+        v2 = self.lib.backup_directory(safe_src).version
+
+        logo = next(f for f in self.lib.list_files(v1) if f.relpath == rel)
+        sha = logo.sha256
+        obj_path = object_abs_path(self.libdir, sha)
+        corrupt_same_length_object(obj_path, good)
+
+        repair_src = os.path.join(self.tmp, "repair-src-after")
+        make_tree(repair_src, {rel: good})
+
+        ready = os.path.join(self.tmp, "kill-after-ready")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.repair_backup_kill_at,
+            args=(self.libdir, repair_src, ready, "after_replace", sha),
+        )
+        p.start()
+        self.assertTrue(wait_for_file(ready, 20))
+        p.join(15)
+        self.assertNotEqual(p.exitcode, 0)
+        time.sleep(0.8)
+
+        # rename 已原子完成：正式载荷是完好字节，且只有一份正式对象。
+        self.assertEqual(read_file(obj_path), good)
+        self.assertIsNone(verify_object(self.libdir, sha, len(good)))
+        official = [
+            n
+            for n in os.listdir(os.path.dirname(obj_path))
+            if not n.startswith(".tmp-")
+        ]
+        self.assertEqual(official, [sha])
+
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        try:
+            # 被强杀的修复备份未确认，不产生可见新版本；版本号规则不变。
+            self.assertEqual([v.version for v in lib2.list_versions()], [1, 2])
+            self.assertEqual(lib2.list_jobs(include_terminal=False), [])
+
+            dest1 = os.path.join(self.tmp, "kill-after-v1")
+            result = lib2.restore_version(v1, dest1)
+            self.assertEqual(read_file(os.path.join(dest1, rel)), good)
+            self.assertEqual(read_file(os.path.join(dest1, "keep.txt")), b"keep")
+            self.assertEqual(result.delivered_files, 2)
+
+            dest2 = os.path.join(self.tmp, "kill-after-v2")
+            lib2.restore_version(v2, dest2)
+            self.assertEqual(tree_data(dest2), {"free.bin": b"FREE-BYTES-2"})
+        finally:
+            lib2.close()
 
 
 # ---------------------------------------------------------------------- #

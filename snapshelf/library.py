@@ -250,17 +250,18 @@ class SnapshotLibrary:
                         "INSERT OR IGNORE INTO job_pins(job_id, sha256) VALUES(?,?)",
                         (job_id, sha),
                     )
-                    # 若该对象曾被判定损坏，则用这次的完好源文件修复它。
-                    row = conn.execute(
-                        "SELECT corrupt FROM objects WHERE sha256=?", (sha,)
-                    ).fetchone()
-                    if row is not None and row["corrupt"]:
-                        storage.remove_object(self.root, sha)
-                    storage.publish_object(self.root, abs_path, sha)
+                    # 正常备份即损坏自愈入口：核验正式对象的实际字节。
+                    # 已存在且完好 -> 去重保留（同内容只有一份正式载荷）；
+                    # 缺失 / 已登记损坏 / 未上报的字节损坏 -> 用本次完好源
+                    # 文件经临时文件 + 原子 replace 修好，引用同一哈希的历史
+                    # 版本随即恢复可用。版本号与撤回边界沿用既有规则。
+                    storage.publish_object(self.root, abs_path, sha, size)
                     conn.execute(
-                        "INSERT INTO objects(sha256,size,corrupt,created_at)"
-                        " VALUES(?,?,0,?) ON CONFLICT(sha256) DO UPDATE SET"
-                        " corrupt=0, size=excluded.size",
+                        "INSERT INTO objects(sha256,size,corrupt,corrupt_reason,"
+                        "corrupt_at,created_at) VALUES(?,?,0,'',NULL,?)"
+                        " ON CONFLICT(sha256) DO UPDATE SET"
+                        " corrupt=0, corrupt_reason='', corrupt_at=NULL,"
+                        " size=excluded.size",
                         (sha, size, dbmod.now()),
                     )
                     entries.append((version, rel, sha, size))
@@ -339,8 +340,53 @@ class SnapshotLibrary:
             conflicts.extend(r["relpath"] for r in rows)
         return conflicts
 
-    def _build_stage(self, conn, job_id: int, version: int, stage: str) -> list[str]:
-        """按当前可见集构建（或重建）恢复暂存目录，返回交付的相对路径列表。"""
+    def _record_object_corruption(
+        self,
+        conn: sqlite3.Connection,
+        sha256_hex: str,
+        expected_size: int,
+        reason: str,
+    ) -> bool:
+        """把一次实测到的载荷损坏登记进 ``objects``。
+
+        关键的迟到裁决防护：恢复可能在核验时读到坏副本后被暂停（或调度
+        延迟），而在此期间另一个进程已用同内容完好素材走完正常备份、把
+        正式对象原子替换修复。登记前必须重新核验当前正式字节：
+
+        - 当前仍坏 -> 写入 ``corrupt=1`` 与原因，返回 ``True``；
+        - 当前已完好 -> 说明本次读到的是旧坏副本，绝不把已修复对象重新
+          标坏，反而把库内裁决校正为完好，返回 ``False``。
+
+        这样迟到的坏结果最多让本次恢复失败，不会污染后续恢复。
+        """
+
+        current_reason = storage.verify_object(self.root, sha256_hex, expected_size)
+        ts = dbmod.now()
+        if current_reason is None:
+            conn.execute(
+                "UPDATE objects SET corrupt=0, corrupt_reason='', corrupt_at=? "
+                "WHERE sha256=?",
+                (ts, sha256_hex),
+            )
+            return False
+        conn.execute(
+            "INSERT INTO objects(sha256,size,corrupt,corrupt_reason,corrupt_at,"
+            "created_at) VALUES(?,?,1,?,?,?)"
+            " ON CONFLICT(sha256) DO UPDATE SET corrupt=1,"
+            " corrupt_reason=excluded.corrupt_reason,"
+            " corrupt_at=excluded.corrupt_at",
+            (sha256_hex, expected_size, current_reason or reason, ts, ts),
+        )
+        return True
+
+    def _build_stage(
+        self, conn: sqlite3.Connection, job_id: int, version: int, stage: str
+    ) -> list[tuple[str, str, int]]:
+        """按当前可见集构建（或重建）恢复暂存目录。
+
+        复制后逐个核验暂存副本的实际字节（SHA-256 + 尺寸与清单一致），
+        保证"交付前核验实际字节"；返回 ``(relpath, sha256, size)`` 列表。
+        """
         if os.path.exists(stage):
             shutil.rmtree(stage)
         os.makedirs(stage)
@@ -349,14 +395,32 @@ class SnapshotLibrary:
         ) as fh:
             fh.write(str(job_id))
         rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version,)).fetchall()
-        relpaths = [r["relpath"] for r in rows]
+        entries: list[tuple[str, str, int]] = []
         for r in rows:
             src_obj = storage.object_abs_path(self.root, r["sha256"])
             out_path = relpath_to_fs(r["relpath"], stage)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             shutil.copyfile(src_obj, out_path)
+            # 交付前核验实际字节：暂存副本必须与清单登记的哈希/尺寸一致。
+            actual_sha, actual_size = storage.hash_file(out_path)
+            if actual_sha != r["sha256"] or actual_size != r["size"]:
+                raise PayloadCorrupted(
+                    f"版本 {version} 恢复暂存文件字节核验失败，未发布任何目录: "
+                    f"{r['relpath']}",
+                    [
+                        (
+                            r["relpath"],
+                            version,
+                            r["sha256"],
+                            f"暂存副本核验不符（期望 {r['size']}B/"
+                            f"{r['sha256'][:12]}…，实际 {actual_size}B/"
+                            f"{actual_sha[:12]}…）",
+                        )
+                    ],
+                )
+            entries.append((r["relpath"], r["sha256"], r["size"]))
             self._heartbeat(conn, job_id)
-        return relpaths
+        return entries
 
     def complete_restore(self, job_id: int) -> RestoreResult:
         self._require_open()
@@ -398,18 +462,61 @@ class SnapshotLibrary:
                         f"不会交付半成品: {sorted(set(conflicts))}"
                     )
 
-                # 2) 先核验全部所需载荷，任一损坏都不创建任何交付内容。
+                # 2) 核验全部所需载荷，任一损坏都不创建任何交付内容。
+                #    库内已裁决损坏的对象直接按登记原因拒绝——重开库后也
+                #    不会再打开/读取坏载荷；只有未登记的对象才真实读字节。
+                needed_shas = list({r["sha256"] for r in rows})
+                verdicts: dict[str, sqlite3.Row] = {}
+                for i in range(0, len(needed_shas), 500):
+                    batch = needed_shas[i : i + 500]
+                    placeholders = dbmod.placeholders(len(batch))
+                    for vr in conn.execute(
+                        "SELECT sha256, corrupt, corrupt_reason FROM objects"
+                        f" WHERE sha256 IN ({placeholders})",
+                        batch,
+                    ):
+                        verdicts[vr["sha256"]] = vr
+
                 corrupted: list[tuple] = []
                 for r in rows:
-                    reason = storage.verify_object(self.root, r["sha256"], r["size"])
-                    if reason is not None:
-                        conn.execute(
-                            "UPDATE objects SET corrupt=1 WHERE sha256=?",
-                            (r["sha256"],),
+                    verdict = verdicts.get(r["sha256"])
+                    if verdict is not None and verdict["corrupt"]:
+                        why = (
+                            verdict["corrupt_reason"]
+                            or "库内已登记该载荷损坏（重开后直接拒绝，未读取坏载荷）"
                         )
                         corrupted.append(
-                            (r["relpath"], version, r["sha256"], reason)
+                            (r["relpath"], version, r["sha256"], why)
                         )
+                        continue
+                    reason = storage.verify_object(
+                        self.root, r["sha256"], r["size"]
+                    )
+                    if reason is None:
+                        continue
+                    # 实测损坏：登记前复核当前字节，挡住"旧读取 + 迟到裁决"
+                    # 覆盖先行完成的正常备份修复。
+                    still_bad = self._record_object_corruption(
+                        conn, r["sha256"], r["size"], reason
+                    )
+                    if still_bad:
+                        recorded = conn.execute(
+                            "SELECT corrupt_reason FROM objects WHERE sha256=?",
+                            (r["sha256"],),
+                        ).fetchone()
+                        why = (
+                            recorded["corrupt_reason"]
+                            if recorded is not None and recorded["corrupt_reason"]
+                            else reason
+                        )
+                    else:
+                        why = (
+                            f"{reason}；但登记前复核发现该对象已被同内容完好"
+                            "备份修复，本次为读到旧坏副本的迟到结果，未写入损坏标记"
+                        )
+                    corrupted.append(
+                        (r["relpath"], version, r["sha256"], why)
+                    )
                 if corrupted:
                     self._fail_job(job_id)
                     detail = "; ".join(
@@ -421,8 +528,9 @@ class SnapshotLibrary:
                         corrupted,
                     )
 
-                # 3) 构建暂存目录（对用户不可见为成品）。
-                relpaths = self._build_stage(conn, job_id, version, stage)
+                # 3) 构建暂存目录并逐个核验副本实际字节（对用户不可见为成品）。
+                entries = self._build_stage(conn, job_id, version, stage)
+                relpaths = [item[0] for item in entries]
 
                 # 4) 交付前核验撤回边界与目标占用。
                 conflicts = self._has_delivery_conflict(conn, job_id, relpaths)
@@ -448,7 +556,8 @@ class SnapshotLibrary:
                     if not conflicts:
                         break
                     self._remove_owned_dest(dest, job_id)
-                    relpaths = self._build_stage(conn, job_id, version, stage)
+                    entries = self._build_stage(conn, job_id, version, stage)
+                    relpaths = [item[0] for item in entries]
                 if conflicts:
                     shutil.rmtree(stage, ignore_errors=True)
                     self._fail_job(job_id)
@@ -480,7 +589,7 @@ class SnapshotLibrary:
             job=self._get_job(job_id),
             version=version,
             target=dest,
-            delivered_files=len(relpaths),
+            delivered_files=len(entries),
         )
 
     @staticmethod

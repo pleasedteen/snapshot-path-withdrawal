@@ -65,11 +65,15 @@ CREATE TABLE IF NOT EXISTS tombstones (
 CREATE INDEX IF NOT EXISTS idx_tomb_path_seq ON tombstones(relpath, seq);
 
 -- 内容寻址有效载荷登记表。物理文件丢失或哈希不符时 corrupt=1。
+-- corrupt_reason/corrupt_at 持久化最近一次裁决：重开库后恢复直接按
+-- 库内裁决拒绝，不再打开/读取已报坏的载荷。
 CREATE TABLE IF NOT EXISTS objects (
-    sha256     TEXT PRIMARY KEY,
-    size       INTEGER NOT NULL,
-    corrupt    INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
+    sha256         TEXT PRIMARY KEY,
+    size           INTEGER NOT NULL,
+    corrupt        INTEGER NOT NULL DEFAULT 0,
+    corrupt_reason TEXT NOT NULL DEFAULT '',
+    corrupt_at     REAL,
+    created_at     REAL NOT NULL
 );
 
 -- 在途作业对有效载荷的引用：备份搬运中 / 恢复核验中的对象不会被回收。
@@ -95,9 +99,20 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 
 def initialize(conn: sqlite3.Connection) -> None:
-    """建库（幂等）并写入 schema 版本。"""
+    """建库（幂等）、写入 schema 版本，并对旧库做列级迁移。"""
 
     conn.executescript(SCHEMA)
+    # 旧版本库的 objects 表缺少裁决明细列：幂等补齐（SQLite 不支持
+    # ADD COLUMN IF NOT EXISTS，先查 pragma 再补）。
+    object_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(objects)")
+    }
+    if "corrupt_reason" not in object_cols:
+        conn.execute(
+            "ALTER TABLE objects ADD COLUMN corrupt_reason TEXT NOT NULL DEFAULT ''"
+        )
+    if "corrupt_at" not in object_cols:
+        conn.execute("ALTER TABLE objects ADD COLUMN corrupt_at REAL")
     conn.execute(
         "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
         "ON CONFLICT(key) DO NOTHING",
