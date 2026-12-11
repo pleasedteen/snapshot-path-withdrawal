@@ -11,6 +11,38 @@ from contextlib import contextmanager
 from .errors import LibraryBusy
 
 
+def job_lease_path(library_root: str, job_id: int) -> str:
+    """在途作业租约锁文件路径（位于 ``meta/jobs`` 下）。"""
+
+    return os.path.join(library_root, "meta", "jobs", f"{job_id}.lock")
+
+
+def try_acquire_job_lease(path: str) -> int | None:
+    """非阻塞地取得某在途作业的租约锁；被其他进程持有时返回 ``None``。
+
+    进程被 ``SIGKILL``/``SIGSTOP`` 时内核维护该锁：被强杀即自动释放，
+    从而可被回收进程立即判定为孤儿；仍存活（哪怕被暂停）则不会释放。
+    """
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EACCES):
+            return None
+        raise
+    return fd
+
+
+def release_job_lease(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class LibraryLock:
     """封装 ``meta/lock`` 上的 BSD 锁。
 

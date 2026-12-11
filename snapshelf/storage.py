@@ -107,3 +107,31 @@ def clean_tmp_objects(library_root: str) -> int:
                 except FileNotFoundError:
                     pass
     return removed
+
+
+def purge_unregistered_objects(
+    library_root: str, registered: set[str]
+) -> int:
+    """删除对象目录里任何不属于 ``registered`` 的普通文件。
+
+    覆盖两类残留：被强退时留下的 ``.tmp-*`` 半成品，以及名字不合法的
+    游离文件。调用方必须在库级排他锁内、且以当前登记表快照为 ``registered``
+    调用，才能保证只清理真正不可达的内容。
+
+    返回删除的条目数。
+    """
+
+    removed = 0
+    objects_root = os.path.join(library_root, "objects")
+    if not os.path.isdir(objects_root):
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(objects_root):
+        for name in filenames:
+            if name in registered:
+                continue
+            try:
+                os.unlink(os.path.join(dirpath, name))
+                removed += 1
+            except FileNotFoundError:
+                pass
+    return removed

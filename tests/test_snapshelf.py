@@ -616,6 +616,309 @@ class SnapShelfTestCase(unittest.TestCase):
             )
         )
 
+    # -------------------------------------------------------------- #
+    # 11. 备份停在文件边界时：回收不被卡住，暂停的备份仍能原版本完成
+    # -------------------------------------------------------------- #
+    def _start_paused_backup(self) -> tuple[object, str, str, str]:
+        tag = f"pause-{time.monotonic_ns()}"
+        ready = os.path.join(self.tmp, f"{tag}-ready")
+        resume = os.path.join(self.tmp, f"{tag}-resume")
+        result = os.path.join(self.tmp, f"{tag}-result")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.backup_pause_between_files,
+            # 在第 2 个文件之前暂停：此时第 1 个文件已搬入并钉住，
+            # 正“等待读取下一个文件”。
+            args=(self.libdir, self.src, ready, resume, result, 2),
+        )
+        p.start()
+        for _ in range(500):
+            if os.path.exists(ready):
+                break
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(ready), "子进程未停到文件边界")
+        return p, resume, result, ready
+
+    def test_gc_does_not_block_on_backup_paused_between_files(self) -> None:
+        # 两个文件：子进程搬完第一个后停在读第二个之前。
+        make_tree(self.src, {"a.bin": b"AAAA" * 64, "b.bin": b"BBBB" * 64})
+        p, resume, result, _ready = self._start_paused_backup()
+        try:
+            t0 = time.monotonic()
+            report = self.lib.garbage_collect()
+            elapsed = time.monotonic() - t0
+            # 回收不能被这份“停在文件之间”的备份卡住。
+            self.assertLess(elapsed, 5.0, "回收被暂停的备份拖住")
+            # 在途备份仍被视作活作业，其已搬入的对象一个都不能删。
+            self.assertGreaterEqual(report.reachable_objects, 1)
+            jobs = self.lib.list_jobs(include_terminal=False)
+            self.assertTrue(
+                any(j.kind == "backup" and j.state in ("accepted", "running")
+                    for j in jobs),
+                "暂停中的备份不得被回收判死",
+            )
+            # 已搬入的对象必须仍在。
+            from snapshelf.storage import hash_bytes
+            self.assertTrue(
+                os.path.exists(
+                    object_abs_path(self.libdir, hash_bytes(b"AAAA" * 64))
+                )
+            )
+        finally:
+            write_file(resume, b"go")
+            p.join(30)
+        self.assertEqual(p.exitcode, 0)
+        # 暂停的备份按原版本正常完成，清单完整可恢复。
+        version = int(read_file(result))
+        self.assertEqual([v.version for v in self.lib.list_versions()], [version])
+        self.assertEqual(
+            {f.relpath for f in self.lib.list_files(version)},
+            {"a.bin", "b.bin"},
+        )
+        dest = os.path.join(self.tmp, "paused-restore")
+        self.lib.restore_version(version, dest)
+        self.assertEqual(tree_data(dest), tree_data(self.src))
+
+    def test_killed_paused_backup_reaped_by_gc_and_payloads_freed(self) -> None:
+        # 两个文件；子进程停在读第二个之前，随后被强杀。
+        content_a = b"A" * (1024 * 1024)
+        content_b = b"B" * (1024 * 1024)
+        make_tree(self.src, {"a.bin": content_a, "b.bin": content_b})
+        p, _resume, _result, _ready = self._start_paused_backup()
+        # 硬杀：不执行任何清理。
+        p.kill()
+        p.join(10)
+        self.assertNotEqual(p.exitcode, 0)
+
+        from snapshelf.storage import hash_bytes
+        a_sha = hash_bytes(content_a)
+
+        # 回收必须立即结束该已死作业，不留下可见版本，也不留它独占的素材。
+        report = self.lib.garbage_collect()
+        self.assertGreaterEqual(report.deleted_objects, 1)
+        self.assertEqual(self.lib.list_versions(), [], "死作业不得留下可见版本")
+        self.assertEqual(self.lib.list_jobs(include_terminal=False), [])
+        self.assertFalse(
+            os.path.exists(object_abs_path(self.libdir, a_sha)),
+            "已死备份独占的素材必须被回收",
+        )
+        # 再回收一次保持稳定。
+        self.assertEqual(self.lib.garbage_collect().deleted_objects, 0)
+
+    def test_withdraw_before_kill_and_restore_history(self) -> None:
+        """两种崩溃场景下都能按“最近确认的撤回”恢复历史文件。"""
+        make_tree(self.src, {"keep.txt": b"keep", "drop.tmp": b"drop"})
+        r1 = self.lib.backup_directory(self.src)  # v1 确认
+        self.lib.withdraw("drop.tmp")             # 最近确认的撤回
+
+        # 场景 A：备份停在文件边界期间开回收（不卡），随后完成。
+        p, resume, _result, _ready = self._start_paused_backup()
+        try:
+            self.lib.garbage_collect()
+        finally:
+            write_file(resume, b"go")
+            p.join(30)
+        self.assertEqual(p.exitcode, 0)
+
+        # 场景 B：另一次备份停在边界后被强杀，再回收。
+        p2, _resume2, _result2, _ready2 = self._start_paused_backup()
+        p2.kill()
+        p2.join(10)
+        self.lib.garbage_collect()
+
+        # 无论哪条路径，按最近确认的撤回恢复历史版本，drop.tmp 必须缺席。
+        dest = os.path.join(self.tmp, "history-after-crash")
+        self.lib.restore_version(r1.version, dest)
+        self.assertEqual(tree_data(dest), {"keep.txt": b"keep"})
+
+    def test_paused_backup_survives_stale_heartbeat_via_lease(self) -> None:
+        """心跳过期但进程仍存活（被暂停）的备份不得被判死，须按原版本完成。"""
+        make_tree(self.src, {"a.bin": b"A" * 4096, "b.bin": b"B" * 4096})
+        p, resume, result, _ready = self._start_paused_backup()
+        try:
+            # 把在途备份的心跳改成远早于 stale_age，模拟长时间暂停。
+            conn = sqlite3.connect(
+                os.path.join(self.libdir, "meta", "snapshots.db")
+            )
+            conn.execute(
+                "UPDATE jobs SET heartbeat=? WHERE state IN ('accepted','running')",
+                (time.time() - 3600,),
+            )
+            conn.commit()
+            conn.close()
+
+            report = self.lib.garbage_collect()
+            # 租约仍在 -> 作业存活，其素材不得被回收。
+            self.assertGreaterEqual(report.reachable_objects, 1)
+            live = [
+                j for j in self.lib.list_jobs(include_terminal=False)
+                if j.kind == "backup"
+            ]
+            self.assertEqual(len(live), 1, "被暂停的备份不得被判死")
+            self.assertEqual(self.lib.list_versions(), [])
+        finally:
+            write_file(resume, b"go")
+            p.join(30)
+        self.assertEqual(p.exitcode, 0)
+        version = int(read_file(result))
+        self.assertEqual([v.version for v in self.lib.list_versions()], [version])
+        dest = os.path.join(self.tmp, "stale-restore")
+        self.lib.restore_version(version, dest)
+        self.assertEqual(tree_data(dest), tree_data(self.src))
+
+    # -------------------------------------------------------------- #
+    # 13. 恢复停在半途：回收不卡住；强杀后回收清理，历史撤回仍生效
+    # -------------------------------------------------------------- #
+    def test_gc_does_not_block_on_restore_between_files(self) -> None:
+        make_tree(self.src, {"a.bin": b"A" * 65536, "b.bin": b"B" * 65536})
+        self.lib.backup_directory(self.src)
+
+        ready = os.path.join(self.tmp, "rest-pause-ready")
+        resume = os.path.join(self.tmp, "rest-pause-resume")
+        dest = os.path.join(self.tmp, "rest-pause-dest")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.restore_pause_midway,
+            args=(self.libdir, 1, dest, ready, resume),
+        )
+        p.start()
+        try:
+            for _ in range(500):
+                if os.path.exists(ready):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(os.path.exists(ready))
+            t0 = time.monotonic()
+            report = self.lib.garbage_collect()
+            self.assertLess(time.monotonic() - t0, 5.0, "回收被恢复拖住")
+            self.assertGreaterEqual(report.reachable_objects, 2)
+        finally:
+            write_file(resume, b"go")
+            p.join(30)
+        self.assertEqual(p.exitcode, 0)
+        self.assertEqual(tree_data(dest), tree_data(self.src))
+
+    def test_killed_restore_midway_cleaned_by_gc_keeps_withdrawal(self) -> None:
+        make_tree(self.src, {"keep.txt": b"keep", "drop.tmp": b"drop"})
+        r1 = self.lib.backup_directory(self.src)
+        self.lib.withdraw("drop.tmp")  # 最近确认的撤回
+
+        ready = os.path.join(self.tmp, "rest-kill-ready")
+        dest = os.path.join(self.tmp, "rest-kill-dest")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.restore_then_kill_midway,
+            args=(self.libdir, r1.version, dest, ready),
+        )
+        p.start()
+        p.join(20)
+        self.assertNotEqual(p.exitcode, 0)
+        # 暂存半成品此时可能已存在（复制已被中止）。
+        report = self.lib.garbage_collect()
+        self.assertGreaterEqual(report.deleted_objects, 0)
+        self.assertEqual(self.lib.list_jobs(include_terminal=False), [])
+        self.assertFalse(os.path.exists(dest), "死恢复不得留下交付目录")
+        leftovers = [
+            name for name in os.listdir(self.tmp)
+            if name.startswith(os.path.basename(dest) + ".snapshelf-stage-")
+        ]
+        self.assertEqual(leftovers, [], "死恢复不得留下暂存目录")
+
+        # 历史文件仍按最近确认的撤回恢复：drop.tmp 缺席，keep.txt 在。
+        out = os.path.join(self.tmp, "after-killed-restore")
+        self.lib.restore_version(r1.version, out)
+        self.assertEqual(tree_data(out), {"keep.txt": b"keep"})
+
+    def test_separate_process_gc_not_blocked_and_paused_backup_completes(self) -> None:
+        """题述主场景：另开进程回收不卡住，暂停的备份按原版本完成。"""
+        make_tree(self.src, {"a.bin": b"A" * 131072, "b.bin": b"B" * 131072})
+        p, resume, result, _ready = self._start_paused_backup()
+        gc_out = os.path.join(self.tmp, "gc-out")
+        try:
+            ctx = mp.get_context("spawn")
+            g = ctx.Process(
+                target=_workers.gc_and_report, args=(self.libdir, gc_out)
+            )
+            g.start()
+            g.join(20)
+            self.assertEqual(g.exitcode, 0, "另开进程的回收未能完成")
+            elapsed, deleted, reachable, live = read_file(gc_out).decode().split(",")
+            self.assertLess(float(elapsed), 5.0, "回收被暂停的备份卡住")
+            self.assertGreaterEqual(int(reachable), 1)
+            # 暂停备份先搬入的对象不得被删。
+            from snapshelf.storage import hash_bytes
+            self.assertTrue(
+                os.path.exists(
+                    object_abs_path(self.libdir, hash_bytes(b"A" * 131072))
+                )
+            )
+        finally:
+            write_file(resume, b"go")
+            p.join(30)
+        self.assertEqual(p.exitcode, 0)
+        version = int(read_file(result))
+        self.assertEqual([v.version for v in self.lib.list_versions()], [version])
+        dest = os.path.join(self.tmp, "sep-gc-restore")
+        self.lib.restore_version(version, dest)
+        self.assertEqual(tree_data(dest), tree_data(self.src))
+
+    # -------------------------------------------------------------- #
+    # 12. 端到端预算：8 个源文件 / 64 MiB 素材，新进程启动到回收完成 ≤ 5s，
+    #     回收后库内普通文件总长 ≤ 可见 + 活作业去重素材 + 8 MiB
+    # -------------------------------------------------------------- #
+    def test_new_process_backup_and_gc_within_budget(self) -> None:
+        src = os.path.join(self.tmp, "budget-src")
+        os.makedirs(src)
+        # 8 个源文件、累计 64 MiB 素材；其中两个文件内容完全相同以验证去重。
+        files: dict[str, bytes] = {}
+        for i in range(7):
+            files[f"asset-{i}.bin"] = (f"asset-{i}:".encode() * (8 * 1024 * 1024))[
+                : 8 * 1024 * 1024
+            ]
+        files["dup.bin"] = files["asset-0.bin"]  # 完全重复 -> 去重
+        make_tree(src, files)
+        total_source = sum(len(v) for v in files.values())
+        self.assertLessEqual(total_source, 64 * 1024 * 1024)
+
+        result_file = os.path.join(self.tmp, "budget-result")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.backup_then_gc_in_new_process,
+            args=(self.libdir, src, result_file),
+        )
+        p.start()
+        p.join(60)
+        self.assertEqual(p.exitcode, 0, "新进程备份+回收未成功退出")
+        elapsed = float(read_file(result_file))
+        self.assertLessEqual(elapsed, 5.0, f"启动到回收完成耗时 {elapsed:.2f}s")
+
+        # 库内普通文件总长（不含 SQLite 与其 WAL/SHM）。
+        lib_bytes = 0
+        for dp, _d, fs in os.walk(self.libdir):
+            for name in fs:
+                full = os.path.join(dp, name)
+                if full.startswith(os.path.join(self.libdir, "meta")):
+                    continue
+                lib_bytes += os.path.getsize(full)
+
+        # 可见文件与活作业所需的去重素材总量。
+        visible_shas: set[str] = set()
+        needed = 0
+        for v in self.lib.list_versions():
+            for f in self.lib.list_files(v.version):
+                if f.sha256 not in visible_shas:
+                    visible_shas.add(f.sha256)
+                    needed += f.size
+        self.assertTrue(self.lib.list_jobs(include_terminal=False) == [])
+        self.assertLessEqual(
+            lib_bytes - needed,
+            8 * 1024 * 1024,
+            f"库内 {lib_bytes} B，可见所需 {needed} B，超出 8 MiB 余量",
+        )
+        # 备份完整可恢复。
+        dest = os.path.join(self.tmp, "budget-restore")
+        self.lib.restore_version(1, dest)
+        self.assertEqual(tree_data(dest), tree_data(src))
 
 # ---------------------------------------------------------------------- #
 # 多进程 worker（顶层函数，spawn 可 pickle）
