@@ -8,6 +8,10 @@
   :meth:`SnapshotLibrary.list_jobs` 看到。
 * 作业 id 全库单调递增，兼任"受理序号"。撤回墓碑的 ``seq`` 直接采用
   撤回作业 id，因此"撤回生效边界"就是一个可比较的整数。
+* 清单按增量存储：每个版本只落"相对前一已确认版本"的变化（含删除
+  标记），提交在单个写事务里完成，并等待前驱版本先确认，保证增量链
+  严格按版本号有序。只读事务（盘点）持快照期间，写事务照常提交，
+  库与 WAL 体积只随实际变化量增长。
 * 文件级 fcntl 锁：备份/恢复搬运持共享锁（可并发），回收与启动清理持
   排他锁。进程被强杀时内核自动释放锁。
 * 有效载荷内容寻址（SHA-256），同内容物理上只存一份，临时文件 + 原子
@@ -46,6 +50,10 @@ from .paths import iter_regular_files, normalize_relpath, relpath_to_fs
 
 # 恢复暂存目录里放置的作业标记，崩溃清理据此辨认自己人，避免误删用户目录。
 _MARKER_PREFIX = ".snapshelf-restore-job-"
+
+# 搬运阶段两次心跳之间的最小间隔（秒）。心跳只用于孤儿判定，
+# 按时间节流可避免"每文件一个事务"把 WAL 撑爆。
+_HEARTBEAT_INTERVAL = 1.0
 
 
 class SnapshotLibrary:
@@ -224,7 +232,17 @@ class SnapshotLibrary:
         return BackupResult(job=job, version=version)
 
     def complete_backup(self, job_id: int) -> BackupResult:
-        """执行已受理备份的数据搬运并提交清单。"""
+        """执行已受理备份的数据搬运并提交清单。
+
+        分两个阶段：
+
+        1. **搬运**（持共享锁，无数据库写）：逐个哈希源文件、去重发布对象，
+           心跳按时间节流，长备份不会被误判为孤儿；
+        2. **提交**（单个写事务）：等待前驱版本确认后，相对前一已确认版本
+           计算增量清单，与对象登记、终结状态在同一事务里原子落库。
+           整个备份的元数据只产生 O(变化数) 的 WAL 帧，盘点读事务在线
+           期间库体积也不会失控。
+        """
         self._require_open()
         job = self._get_job(job_id)
         if job.kind != "backup":
@@ -240,42 +258,40 @@ class SnapshotLibrary:
             conn = self._new_conn()
             try:
                 self._mark(conn, job_id, "running")
-                entries: list[tuple[int, str, str, int]] = []
+                # 对象登记快照：搬运阶段只读，用于决定发布与修复。
+                registered = {
+                    r["sha256"]
+                    for r in conn.execute(
+                        "SELECT sha256 FROM objects WHERE corrupt=0"
+                    ).fetchall()
+                }
+                corrupt = {
+                    r["sha256"]
+                    for r in conn.execute(
+                        "SELECT sha256 FROM objects WHERE corrupt=1"
+                    ).fetchall()
+                }
+                entries: list[tuple[str, str, int]] = []
+                repaired: set[str] = set()
+                last_heartbeat = time.monotonic()
                 for rel, abs_path in iter_regular_files(source_dir):
                     # 提交前再次确认源文件仍在（备份期间源目录理论上不变）。
                     if not os.path.isfile(abs_path):
                         continue
                     sha, size = storage.hash_file(abs_path)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO job_pins(job_id, sha256) VALUES(?,?)",
-                        (job_id, sha),
-                    )
                     # 若该对象曾被判定损坏，则用这次的完好源文件修复它。
-                    row = conn.execute(
-                        "SELECT corrupt FROM objects WHERE sha256=?", (sha,)
-                    ).fetchone()
-                    if row is not None and row["corrupt"]:
+                    if sha in corrupt and sha not in repaired:
                         storage.remove_object(self.root, sha)
+                        repaired.add(sha)
                     storage.publish_object(self.root, abs_path, sha)
-                    conn.execute(
-                        "INSERT INTO objects(sha256,size,corrupt,created_at)"
-                        " VALUES(?,?,0,?) ON CONFLICT(sha256) DO UPDATE SET"
-                        " corrupt=0, size=excluded.size",
-                        (sha, size, dbmod.now()),
-                    )
-                    entries.append((version, rel, sha, size))
-                    self._heartbeat(conn, job_id)
+                    entries.append((rel, sha, size))
+                    if time.monotonic() - last_heartbeat >= _HEARTBEAT_INTERVAL:
+                        self._heartbeat(conn, job_id)
+                        last_heartbeat = time.monotonic()
 
-                # 清单与终结状态在一个事务里原子提交。
-                conn.execute("BEGIN IMMEDIATE")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO files(version,relpath,sha256,size)"
-                    " VALUES(?,?,?,?)",
-                    entries,
+                self._commit_manifest(
+                    conn, job_id, version, entries, registered, repaired
                 )
-                self._mark(conn, job_id, "committed")
-                conn.execute("DELETE FROM job_pins WHERE job_id=?", (job_id,))
-                conn.commit()
             except BaseException:
                 self._fail_job(job_id)
                 raise
@@ -283,6 +299,80 @@ class SnapshotLibrary:
                 conn.close()
 
         return BackupResult(job=self._get_job(job_id), version=version)
+
+    def _commit_manifest(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        version: int,
+        entries: list[tuple[str, str, int]],
+        registered: set[str],
+        repaired: set[str],
+    ) -> None:
+        """单个写事务提交增量清单；必要时等待前驱版本先确认。
+
+        增量链要求严格按版本号顺序提交：本版本的增量是相对"小于本版本号的
+        全部已确认变化"计算的。若前驱备份仍在途，回滚后短暂重试（写事务
+        本身串行，重试期间不持任何锁），超时则失败可重跑。
+        """
+        current = {rel: (sha, size) for rel, sha, size in entries}
+        deadline = time.monotonic() + self._lock_timeout
+        while True:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                blockers = [
+                    r["version"]
+                    for r in conn.execute(
+                        dbmod.INFLIGHT_PREDECESSORS_SQL, (version,)
+                    ).fetchall()
+                ]
+                if blockers:
+                    conn.rollback()
+                    if time.monotonic() >= deadline:
+                        raise SnapShelfError(
+                            f"备份版本 {version} 等待前序版本 {blockers} 确认超时"
+                        )
+                    # 等待期间保持心跳，避免被当作孤儿清理。
+                    self._heartbeat(conn, job_id)
+                    time.sleep(0.05)
+                    continue
+
+                base = {
+                    r["relpath"]: (r["sha256"], r["size"])
+                    for r in conn.execute(
+                        dbmod.RESOLVED_MANIFEST_SQL, (version - 1,)
+                    ).fetchall()
+                }
+                delta: list[tuple] = []
+                for rel, (sha, size) in current.items():
+                    if base.get(rel) != (sha, size):
+                        delta.append((version, rel, sha, size))
+                for rel in base:
+                    if rel not in current:
+                        # 相对前驱消失的路径：落删除标记。
+                        delta.append((version, rel, None, 0))
+                conn.executemany(
+                    "INSERT INTO files(version,relpath,sha256,size)"
+                    " VALUES(?,?,?,?)",
+                    delta,
+                )
+                # 只登记库里还没有的、或本次修复过的对象（通常每版个位数）。
+                now = dbmod.now()
+                for rel, sha, size in entries:
+                    if sha in registered and sha not in repaired:
+                        continue
+                    conn.execute(
+                        "INSERT INTO objects(sha256,size,corrupt,created_at)"
+                        " VALUES(?,?,0,?) ON CONFLICT(sha256) DO UPDATE SET"
+                        " corrupt=0, size=excluded.size",
+                        (sha, size, now),
+                    )
+                self._mark(conn, job_id, "committed")
+                conn.commit()
+                return
+            except BaseException:
+                conn.rollback()
+                raise
 
     def backup_directory(self, source_dir: str) -> BackupResult:
         """便捷方法：受理 + 搬运一次完成，返回已确认备份。"""
@@ -348,7 +438,7 @@ class SnapshotLibrary:
             os.path.join(stage, f"{_MARKER_PREFIX}{job_id}"), "w", encoding="utf-8"
         ) as fh:
             fh.write(str(job_id))
-        rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version,)).fetchall()
+        rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version, version)).fetchall()
         relpaths = [r["relpath"] for r in rows]
         for r in rows:
             src_obj = storage.object_abs_path(self.root, r["sha256"])
@@ -378,7 +468,7 @@ class SnapshotLibrary:
             try:
                 self._mark(conn, job_id, "running")
                 rows = conn.execute(
-                    dbmod.VISIBLE_FILES_SQL, (version,)
+                    dbmod.VISIBLE_FILES_SQL, (version, version)
                 ).fetchall()
 
                 # 钉住本次需要的全部对象。
@@ -528,10 +618,21 @@ class SnapshotLibrary:
             conn = self._new_conn()
             try:
                 self._mark(conn, job_id, "running")
-                visible = {
-                    r["sha256"]
-                    for r in conn.execute(dbmod.REACHABLE_VISIBLE_SQL).fetchall()
-                }
+                # 排他锁下已确认版本集稳定。逐版本解析增量清单，
+                # 把"任一已确认版本里当前可见"的哈希都记为可达。
+                committed = conn.execute(dbmod.COMMITTED_VERSIONS_SQL).fetchall()
+                deltas = conn.execute(dbmod.ALL_DELTAS_SQL).fetchall()
+                tomb_map: dict[str, list[int]] = {}
+                for t in conn.execute(dbmod.ALL_TOMBSTONES_SQL).fetchall():
+                    tomb_map.setdefault(t["relpath"], []).append(t["seq"])
+                visible: set[str] = set()
+                manifests = dbmod.iter_manifests(
+                    [r["version"] for r in committed], deltas
+                )
+                for r, (_version, manifest) in zip(committed, manifests):
+                    for rel, (sha, _size) in manifest.items():
+                        if not dbmod.is_hidden(tomb_map.get(rel), r["job_id"]):
+                            visible.add(sha)
                 pinned = {
                     r["sha256"]
                     for r in conn.execute(dbmod.REACHABLE_PINNED_SQL).fetchall()
@@ -616,52 +717,52 @@ class SnapshotLibrary:
     # ------------------------------------------------------------------ #
 
     def list_versions(self) -> list[VersionInfo]:
-        """列出已确认版本（accepted 但未提交的版本不对外呈现）。"""
+        """列出已确认版本（accepted 但未提交的版本不对外呈现）。
+
+        清单统计按版本序解析增量得到：逐版本应用变化后，分别统计
+        清单总量与被撤回隐藏的条目。
+        """
         self._require_open()
         conn = self._new_conn()
         try:
-            rows = conn.execute(
-                """
-                SELECT v.version, v.job_id, v.created_at, v.source,
-                       (SELECT COUNT(*) FROM files f WHERE f.version=v.version)
-                           AS total_files,
-                       (SELECT COUNT(*) FROM files f
-                         WHERE f.version=v.version AND NOT EXISTS (
-                           SELECT 1 FROM tombstones t
-                           WHERE t.relpath=f.relpath AND t.seq>=v.job_id))
-                           AS visible_files,
-                       (SELECT COALESCE(SUM(f.size),0) FROM files f
-                         WHERE f.version=v.version AND NOT EXISTS (
-                           SELECT 1 FROM tombstones t
-                           WHERE t.relpath=f.relpath AND t.seq>=v.job_id))
-                           AS visible_bytes
-                FROM versions v JOIN jobs j ON j.id=v.job_id
-                WHERE j.state='committed'
-                ORDER BY v.version
-                """
-            ).fetchall()
+            committed = conn.execute(dbmod.COMMITTED_VERSIONS_SQL).fetchall()
+            deltas = conn.execute(dbmod.ALL_DELTAS_SQL).fetchall()
+            tomb_map: dict[str, list[int]] = {}
+            for t in conn.execute(dbmod.ALL_TOMBSTONES_SQL).fetchall():
+                tomb_map.setdefault(t["relpath"], []).append(t["seq"])
         finally:
             conn.close()
-        return [
-            VersionInfo(
-                version=r["version"],
-                job_id=r["job_id"],
-                created_at=r["created_at"],
-                source=r["source"],
-                total_files=r["total_files"],
-                visible_files=r["visible_files"],
-                hidden_files=r["total_files"] - r["visible_files"],
-                visible_bytes=r["visible_bytes"],
+
+        infos: list[VersionInfo] = []
+        manifests = dbmod.iter_manifests([r["version"] for r in committed], deltas)
+        for r, (_version, manifest) in zip(committed, manifests):
+            visible_files = 0
+            visible_bytes = 0
+            for rel, (_sha, size) in manifest.items():
+                if dbmod.is_hidden(tomb_map.get(rel), r["job_id"]):
+                    continue
+                visible_files += 1
+                visible_bytes += size
+            infos.append(
+                VersionInfo(
+                    version=r["version"],
+                    job_id=r["job_id"],
+                    created_at=r["created_at"],
+                    source=r["source"],
+                    total_files=len(manifest),
+                    visible_files=visible_files,
+                    hidden_files=len(manifest) - visible_files,
+                    visible_bytes=visible_bytes,
+                )
             )
-            for r in rows
-        ]
+        return infos
 
     def list_files(self, version: int) -> list[FileEntry]:
         """列出某版本当前可见的文件（撤回命中的条目不列出）。"""
         self._require_open()
         conn = self._new_conn()
         try:
-            rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version,)).fetchall()
+            rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version, version)).fetchall()
         finally:
             conn.close()
         return [

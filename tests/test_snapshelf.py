@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+import random
 import shutil
+import signal
 import sqlite3
+import string
 import tempfile
 import time
 import unittest
@@ -548,7 +551,117 @@ class SnapShelfTestCase(unittest.TestCase):
         self.assertEqual(rels, {"b.bin"})
 
     # -------------------------------------------------------------- #
-    # 10. 其他边界
+    # 10. 盘点场景：快照隔离 + 尺寸预算 + 强制结束后按原编号恢复
+    # -------------------------------------------------------------- #
+    def test_inventory_snapshot_size_budget_and_crash_recovery(self) -> None:
+        """盘点事务只见首版；前台连续备份到 64 版；库尺寸 ≤ 5 MiB；
+        强制结束所有进程后重开，64 个版本按原编号逐一恢复。"""
+        rng = random.Random(20261211)
+        alphabet = string.ascii_letters + string.digits + "_-"
+        # 512 个文件名，每个由 224 个随机 ASCII 字符组成。
+        names = set()
+        while len(names) < 512:
+            names.add("".join(rng.choice(alphabet) for _ in range(224)))
+        names = sorted(names)
+
+        current: dict[str, bytes] = {}
+        for name in names:
+            data = rng.randbytes(64)
+            current[name] = data
+            write_file(os.path.join(self.src, name), data)
+
+        # expected[v] = 版本 v 当前应恢复出的 {相对路径: 内容}。
+        expected: dict[int, dict[str, bytes]] = {}
+        r1 = self.lib.backup_directory(self.src)
+        self.assertEqual(r1.version, 1)
+        expected[1] = dict(current)
+
+        # 盘点程序：同一个 SQLite 只读事务里反复查询已确认版本号。
+        ready = os.path.join(self.tmp, "inventory-ready")
+        log = os.path.join(self.tmp, "inventory.log")
+        ctx = mp.get_context("spawn")
+        p = ctx.Process(
+            target=_workers.inventory_reader, args=(self.libdir, ready, log)
+        )
+        p.start()
+        for _ in range(250):
+            if os.path.exists(ready):
+                break
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(ready), "盘点进程未建立快照")
+        self.assertEqual(read_file(ready).decode(), "1", "盘点快照应只含首版")
+
+        # 前台连续备份到第 64 版，相邻版本只改一个文件的内容。
+        withdrawn = names[300]  # 不在轮换修改范围内（下标 0..62）的路径
+        for v in range(2, 65):
+            if v == 21:
+                # 盘点期间撤回一个路径：对撤回前受理的全部版本隐藏。
+                self.lib.withdraw(withdrawn)
+                for manifest in expected.values():
+                    manifest.pop(withdrawn, None)
+                # 同一路径放修订件，之后受理的备份照常可见、可恢复。
+                current[withdrawn] = rng.randbytes(64)
+                write_file(os.path.join(self.src, withdrawn), current[withdrawn])
+            victim = names[(v - 2) % len(names)]
+            current[victim] = rng.randbytes(64)
+            write_file(os.path.join(self.src, victim), current[victim])
+            r = self.lib.backup_directory(self.src)
+            self.assertEqual(r.version, v)
+            expected[v] = dict(current)
+
+        # 第 64 版已确认且盘点尚未结束：库及其工作文件的表观尺寸
+        # 合计不得超过 5 MiB。
+        self.assertTrue(p.is_alive(), "盘点进程应仍在持有读事务")
+        apparent = 0
+        for dirpath, _dirs, filenames in os.walk(self.libdir):
+            for name in filenames:
+                apparent += os.path.getsize(os.path.join(dirpath, name))
+        self.assertLessEqual(
+            apparent,
+            5 * 1024 * 1024,
+            f"盘点期间库表观尺寸 {apparent} 字节超过 5 MiB",
+        )
+
+        # 强制结束所有进程：SIGKILL 盘点进程，并关闭前台库实例
+        # （连接随用随开，关闭即等价于前台进程退出）。
+        os.kill(p.pid, signal.SIGKILL)
+        p.join(10)
+        self.assertEqual(p.exitcode, -signal.SIGKILL)
+        self.lib.close()
+        # 盘点全程只能看到首版（忽略可能被截断的最后一行）。
+        raw = read_file(log).decode()
+        lines = raw.splitlines()
+        if raw and not raw.endswith("\n"):
+            lines = lines[:-1]
+        self.assertTrue(lines, "盘点进程应有查询记录")
+        self.assertTrue(
+            all(line == "1" for line in lines),
+            f"盘点事务应始终只见首版，实际出现: {sorted(set(lines))}",
+        )
+
+        # 重开库：64 个已确认版本按原编号保留，逐一恢复校验。
+        lib2 = SnapshotLibrary(self.libdir, stale_age=0.5)
+        self.lib = lib2  # tearDown 统一关闭
+        self.assertEqual(
+            [v.version for v in lib2.list_versions()], list(range(1, 65))
+        )
+        for v in range(1, 65):
+            dest = os.path.join(self.tmp, f"restore-{v}")
+            result = lib2.restore_version(v, dest)
+            self.assertEqual(result.delivered_files, len(expected[v]))
+            self.assertEqual(tree_data(dest), expected[v], f"版本 {v} 内容不符")
+            shutil.rmtree(dest)
+        # 撤回按受理顺序生效：撤回前受理的版本不含该路径，
+        # 撤回后受理的版本含同路径修订件。
+        self.assertNotIn(withdrawn, expected[20])
+        self.assertIn(withdrawn, expected[21])
+
+        # 库仍可正常工作：版本号继续递增。
+        r65 = lib2.backup_directory(self.src)
+        self.assertEqual(r65.version, 65)
+
+    # -------------------------------------------------------------- #
+    # 11. 其他边界
     # -------------------------------------------------------------- #
     def test_invalid_relpaths_rejected(self) -> None:
         for bad in ("/abs/path.png", "../escape.png", "a/../../b", "", "  "):
