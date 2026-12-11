@@ -1,6 +1,10 @@
-"""snapshelf：面向制图工作站的本地内容寻址快照库。"""
+"""snapshelf：面向制图工作站的本地内容寻址多进程安全快照库。"""
 
 from .errors import (
+    DraftError,
+    DraftNotFound,
+    DraftStateError,
+    InvalidByteRange,
     InvalidPath,
     LibraryBusy,
     LibraryClosed,
@@ -10,6 +14,8 @@ from .errors import (
 )
 from .models import (
     BackupResult,
+    DraftInfo,
+    DraftPatch,
     FileEntry,
     GcReport,
     Job,
@@ -18,6 +24,7 @@ from .models import (
     WithdrawalInfo,
 )
 from .library import SnapshotLibrary
+from .revisions import Draft, Revision, RevisionDraft, SealResult, WriteAck
 
 __all__ = [
     "SnapshotLibrary",
@@ -34,4 +41,16 @@ __all__ = [
     "WithdrawalInfo",
     "GcReport",
     "Job",
+    # 修订稿（字节范围补丁）
+    "RevisionDraft",
+    "Revision",
+    "Draft",
+    "DraftInfo",
+    "DraftPatch",
+    "WriteAck",
+    "SealResult",
+    "DraftError",
+    "DraftNotFound",
+    "DraftStateError",
+    "InvalidByteRange",
 ]

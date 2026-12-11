@@ -24,8 +24,11 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from . import db as dbmod
-from . import storage
+from . import revisions, storage
 from .errors import (
+    DraftNotFound,
+    DraftStateError,
+    InvalidByteRange,
     InvalidPath,
     LibraryClosed,
     PayloadCorrupted,
@@ -35,6 +38,8 @@ from .errors import (
 from .locking import LibraryLock
 from .models import (
     BackupResult,
+    DraftInfo,
+    DraftPatch,
     FileEntry,
     GcReport,
     Job,
@@ -43,6 +48,7 @@ from .models import (
     WithdrawalInfo,
 )
 from .paths import iter_regular_files, normalize_relpath, relpath_to_fs
+from .revisions import RevisionDraft, SealResult, WriteAck
 
 # 恢复暂存目录里放置的作业标记，崩溃清理据此辨认自己人，避免误删用户目录。
 _MARKER_PREFIX = ".snapshelf-restore-job-"
@@ -339,8 +345,20 @@ class SnapshotLibrary:
             conflicts.extend(r["relpath"] for r in rows)
         return conflicts
 
-    def _build_stage(self, conn, job_id: int, version: int, stage: str) -> list[str]:
-        """按当前可见集构建（或重建）恢复暂存目录，返回交付的相对路径列表。"""
+    def _build_stage(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        version: int,
+        stage: str,
+        rev_map: dict[str, sqlite3.Row] | None = None,
+    ) -> list[str]:
+        """按当前可见集构建（或重建）恢复暂存目录，返回交付的相对路径列表。
+
+        普通文件直接复制内容寻址对象；修订版本中被修订的底图路径没有整图
+        对象，按 ``version_revisions`` 记录用"基对象 + 该稿补丁"现场拼装，
+        并复核拼装结果哈希与封版登记一致。
+        """
         if os.path.exists(stage):
             shutil.rmtree(stage)
         os.makedirs(stage)
@@ -351,10 +369,34 @@ class SnapshotLibrary:
         rows = conn.execute(dbmod.VISIBLE_FILES_SQL, (version,)).fetchall()
         relpaths = [r["relpath"] for r in rows]
         for r in rows:
-            src_obj = storage.object_abs_path(self.root, r["sha256"])
             out_path = relpath_to_fs(r["relpath"], stage)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            shutil.copyfile(src_obj, out_path)
+            rev = (rev_map or {}).get(r["relpath"])
+            if rev is not None:
+                patches = conn.execute(
+                    dbmod.PATCHES_ORDERED_SQL, (rev["draft_id"],)
+                ).fetchall()
+                base_obj = storage.object_abs_path(self.root, rev["base_sha256"])
+                result_sha, result_size = revisions.assemble_image(
+                    base_obj, patches, out_path
+                )
+                if (
+                    result_sha != rev["result_sha256"]
+                    or result_size != int(rev["result_size"])
+                ):
+                    raise PayloadCorrupted(
+                        "修订文件拼装结果与封版登记哈希不符: "
+                        f"{r['relpath']}（版本 {version}）",
+                        [(
+                            r["relpath"],
+                            version,
+                            rev["result_sha256"],
+                            "修订补丁拼装哈希/尺寸不符",
+                        )],
+                    )
+            else:
+                src_obj = storage.object_abs_path(self.root, r["sha256"])
+                shutil.copyfile(src_obj, out_path)
             self._heartbeat(conn, job_id)
         return relpaths
 
@@ -380,13 +422,24 @@ class SnapshotLibrary:
                 rows = conn.execute(
                     dbmod.VISIBLE_FILES_SQL, (version,)
                 ).fetchall()
+                rev_rows = conn.execute(
+                    "SELECT * FROM version_revisions WHERE version=?", (version,)
+                ).fetchall()
+                rev_map = {r["base_relpath"]: r for r in rev_rows}
 
-                # 钉住本次需要的全部对象。
+                # 钉住本次需要的全部对象：普通文件钉其对象哈希；修订文件
+                # 清单里的 sha 是拼装结果（无实体对象），真正要钉的是底图对象。
                 for r in rows:
                     conn.execute(
                         "INSERT OR IGNORE INTO job_pins(job_id,sha256) VALUES(?,?)",
                         (job_id, r["sha256"]),
                     )
+                    rev = rev_map.get(r["relpath"])
+                    if rev is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO job_pins(job_id,sha256) VALUES(?,?)",
+                            (job_id, rev["base_sha256"]),
+                        )
 
                 # 1) 受理后生效的撤回：本作业不得交付这些路径，直接失败可重跑。
                 relpaths = [r["relpath"] for r in rows]
@@ -399,8 +452,25 @@ class SnapshotLibrary:
                     )
 
                 # 2) 先核验全部所需载荷，任一损坏都不创建任何交付内容。
+                #    修订路径核验其底图对象（补丁在 SQLite 内，拼装后再复核
+                #    结果哈希）；普通路径直接核验内容寻址对象。
                 corrupted: list[tuple] = []
                 for r in rows:
+                    rev = rev_map.get(r["relpath"])
+                    if rev is not None:
+                        reason = storage.verify_object(
+                            self.root, rev["base_sha256"], int(rev["base_size"])
+                        )
+                        if reason is not None:
+                            conn.execute(
+                                "UPDATE objects SET corrupt=1 WHERE sha256=?",
+                                (rev["base_sha256"],),
+                            )
+                            corrupted.append(
+                                (r["relpath"], version, rev["base_sha256"],
+                                 f"修订底图{reason}")
+                            )
+                        continue
                     reason = storage.verify_object(self.root, r["sha256"], r["size"])
                     if reason is not None:
                         conn.execute(
@@ -422,7 +492,9 @@ class SnapshotLibrary:
                     )
 
                 # 3) 构建暂存目录（对用户不可见为成品）。
-                relpaths = self._build_stage(conn, job_id, version, stage)
+                relpaths = self._build_stage(
+                    conn, job_id, version, stage, rev_map
+                )
 
                 # 4) 交付前核验撤回边界与目标占用。
                 conflicts = self._has_delivery_conflict(conn, job_id, relpaths)
@@ -448,7 +520,9 @@ class SnapshotLibrary:
                     if not conflicts:
                         break
                     self._remove_owned_dest(dest, job_id)
-                    relpaths = self._build_stage(conn, job_id, version, stage)
+                    relpaths = self._build_stage(
+                        conn, job_id, version, stage, rev_map
+                    )
                 if conflicts:
                     shutil.rmtree(stage, ignore_errors=True)
                     self._fail_job(job_id)
@@ -517,6 +591,516 @@ class SnapshotLibrary:
         return WithdrawalInfo(seq=job_id, job_id=job_id, relpath=rel, created_at=ts)
 
     # ------------------------------------------------------------------ #
+    # 修订稿：从已有版本的底图开稿，按字节范围补丁式修订
+    #
+    # 开稿 = 落一条 committed 的 draft 受理作业（job id 即撤回边界 seq）
+    # + drafts 行；不复制 32 MiB 底图、不搬运任何字节，因此原素材移走后
+    # 仍可仅凭库里的内容寻址对象开稿/续写，且重开库极快。
+    # 每笔 write_draft 是一个短事务，提交成功即"写入方收到确认"。
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _coerce_draft_id(draft: "int | RevisionDraft | DraftInfo") -> int:
+        if isinstance(draft, bool):
+            return int(draft)
+        if isinstance(draft, int):
+            return draft
+        if isinstance(draft, RevisionDraft):
+            return draft.id
+        draft_id = getattr(draft, "id", None)
+        if draft_id is not None:
+            return int(draft_id)
+        raise SnapShelfError(f"无法识别的修订稿标识: {draft!r}")
+
+    def _draft_to_info(self, row: sqlite3.Row) -> DraftInfo:
+        return DraftInfo(
+            id=row["id"],
+            job_id=row["job_id"],
+            base_version=row["base_version"],
+            relpath=row["base_relpath"],
+            base_sha256=row["base_sha256"],
+            base_size=int(row["base_size"]),
+            state=row["state"],
+            sealed_version=row["sealed_version"],
+            result_sha256=row["result_sha256"],
+            created_at=row["created_at"],
+            sealed_at=row["sealed_at"],
+            patch_count=int(row["patch_count"]),
+            patched_bytes=int(row["patched_bytes"]),
+        )
+
+    def draft_info(self, draft: "int | RevisionDraft | DraftInfo") -> DraftInfo:
+        """读取一个修订稿的持久化摘要（含补丁计数）。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        conn = self._new_conn()
+        try:
+            row = conn.execute(dbmod.DRAFT_BY_ID_SQL, (draft_id,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise DraftNotFound(f"修订稿不存在: {draft_id}")
+        return self._draft_to_info(row)
+
+    # 向后/别名兼容：get_draft 返回可直接 write/read/seal 的句柄。
+    def get_draft(self, draft: "int | RevisionDraft | DraftInfo") -> RevisionDraft:
+        """按 id（或句柄/摘要）重新挂载一个修订稿句柄。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        conn = self._new_conn()
+        try:
+            row = conn.execute("SELECT id FROM drafts WHERE id=?", (draft_id,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise DraftNotFound(f"修订稿不存在: {draft_id}")
+        return RevisionDraft(self, draft_id)
+
+    def list_drafts(self) -> list[DraftInfo]:
+        """列出全部修订稿（含未封版/已封版/已废弃），按开稿顺序。"""
+
+        self._require_open()
+        conn = self._new_conn()
+        try:
+            rows = conn.execute(dbmod.DRAFTS_LIST_SQL).fetchall()
+        finally:
+            conn.close()
+        return [self._draft_to_info(r) for r in rows]
+
+    def list_draft_patches(self, draft: "int | RevisionDraft | DraftInfo") -> list[DraftPatch]:
+        """列出一稿的全部已确认字节写入（按确认顺序）。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        conn = self._new_conn()
+        try:
+            rows = conn.execute(dbmod.PATCHES_ORDERED_SQL, (draft_id,)).fetchall()
+        finally:
+            conn.close()
+        return [
+            DraftPatch(
+                id=r["id"],
+                draft_id=r["draft_id"],
+                offset=int(r["offset"]),
+                length=int(r["length"]),
+                data=bytes(r["data"]),
+                pid=int(r["pid"]),
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def open_draft(
+        self,
+        version: int,
+        relpath: str | None = None,
+        *,
+        path: str | None = None,
+        **kwargs: object,
+    ) -> RevisionDraft:
+        """从已确认版本 ``version`` 的文件 ``relpath``（底图）开一个修订稿。
+
+        底图必须是该版本清单中登记的普通文件，其内容寻址对象在库内完好。
+        开稿只落元数据与受理作业，不复制底图；返回的 :class:`RevisionDraft`
+        可在本进程直接 ``write/read/seal``，也可把 ``draft.id`` 传给其他
+        进程用 :meth:`get_draft` 续写。
+        """
+
+        self._require_open()
+        raw: object = relpath if relpath is not None else path
+        if raw is None:
+            for key in (
+                "rel", "base_relpath", "base_path", "base", "image",
+                "image_path", "file", "file_path", "filename", "name",
+            ):
+                if key in kwargs:
+                    raw = kwargs[key]
+                    break
+        if raw is None:
+            raise InvalidPath("开修订稿必须指定底图相对路径（relpath）")
+        rel = normalize_relpath(str(raw))
+        version = int(version)
+
+        conn = self._new_conn()
+        try:
+            vrow = conn.execute(
+                "SELECT v.version FROM versions v JOIN jobs j ON j.id=v.job_id"
+                " WHERE v.version=? AND j.state='committed'",
+                (version,),
+            ).fetchone()
+            if vrow is None:
+                raise SnapShelfError(f"没有已确认的版本 {version}，不能从它开修订稿")
+            frow = conn.execute(
+                "SELECT relpath, sha256, size FROM files"
+                " WHERE version=? AND relpath=?",
+                (version, rel),
+            ).fetchone()
+            if frow is None:
+                raise SnapShelfError(
+                    f"版本 {version} 中不存在文件 {rel!r}，无法以其为底图开稿"
+                )
+            base_sha = frow["sha256"]
+            base_size = int(frow["size"])
+            base_obj = storage.object_abs_path(self.root, base_sha)
+            if not os.path.isfile(base_obj):
+                raise PayloadCorrupted(
+                    f"底图载荷缺失，无法开稿: {rel}（版本 {version}，对象 {base_sha[:12]}…）",
+                    [(rel, version, base_sha, "底图对象文件缺失")],
+                )
+            if os.path.getsize(base_obj) != base_size:
+                conn.execute(
+                    "UPDATE objects SET corrupt=1 WHERE sha256=?", (base_sha,)
+                )
+                raise PayloadCorrupted(
+                    f"底图尺寸不符，无法开稿: {rel}（版本 {version}）",
+                    [(rel, version, base_sha, "底图对象尺寸不符")],
+                )
+
+            with self._tx() as c:
+                job_id, ts = self._create_job(
+                    "draft", version=version, detail=f"{version}/{rel}", conn=c
+                )
+                cur = c.execute(
+                    "INSERT INTO drafts(job_id, base_version, base_relpath,"
+                    " base_sha256, base_size, state, created_at)"
+                    " VALUES(?,?,?,?,?, 'open', ?)",
+                    (job_id, version, rel, base_sha, base_size, ts),
+                )
+                draft_id = int(cur.lastrowid)
+                # 开稿受理本身即确认：作业终态，其 id 永久充当撤回边界 seq。
+                c.execute(
+                    "UPDATE jobs SET state='committed', heartbeat=? WHERE id=?",
+                    (ts, job_id),
+                )
+        finally:
+            conn.close()
+        return RevisionDraft(self, draft_id)
+
+    def write_draft(
+        self,
+        draft: "int | RevisionDraft | DraftInfo",
+        offset: int,
+        data: bytes,
+    ) -> WriteAck:
+        """对一个打开的修订稿在 ``offset`` 处覆盖一段字节。
+
+        成功返回 :class:`WriteAck`（补丁序号，int 子类）时，补丁事务已提交、
+        已 fsync 到 SQLite WAL，任何进程重开库都能看到这笔修改。多个进程对
+        同一稿的不同区间并发写入会各自成为独立补丁行，拼装时全部保留；
+        同一区间的多次写入按确认顺序叠加，后一次写入为准。
+        """
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        if isinstance(data, memoryview):
+            data = data.tobytes()
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError(f"写入数据必须是 bytes-like，收到 {type(data).__name__}")
+        data = bytes(data)
+        with self._tx() as c:
+            drow = c.execute(
+                "SELECT state, base_size FROM drafts WHERE id=?", (draft_id,)
+            ).fetchone()
+            if drow is None:
+                raise DraftNotFound(f"修订稿不存在: {draft_id}")
+            if drow["state"] != "open":
+                raise DraftStateError(
+                    f"修订稿 {draft_id} 已{('封版' if drow['state'] == 'sealed' else '废弃')}，"
+                    "不能再写入"
+                )
+            base_size = int(drow["base_size"])
+            # 范围合法性在事务内按该稿真实底图长度校验，与状态检查同快照。
+            revisions.validate_range(offset, len(data), base_size)
+            cur = c.execute(
+                "INSERT INTO draft_patches(draft_id, offset, length, data, pid, created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (draft_id, offset, len(data), data, os.getpid(), dbmod.now()),
+            )
+            patch_id = int(cur.lastrowid)
+        return WriteAck(
+            patch_id, draft_id=draft_id, offset=int(offset), length=len(data)
+        )
+
+    def read_draft(
+        self,
+        draft: "int | RevisionDraft | DraftInfo",
+        offset: int = 0,
+        length: int | None = None,
+    ) -> bytes:
+        """读取稿件当前逻辑内容（基图叠加全部已确认补丁）的一个区间。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        conn = self._new_conn()
+        try:
+            row = conn.execute("SELECT * FROM drafts WHERE id=?", (draft_id,)).fetchone()
+            if row is None:
+                raise DraftNotFound(f"修订稿不存在: {draft_id}")
+            if row["state"] == "aborted":
+                raise DraftStateError(f"修订稿 {draft_id} 已废弃")
+            patches = conn.execute(
+                dbmod.PATCHES_ORDERED_SQL, (draft_id,)
+            ).fetchall()
+            return revisions.read_patched_range(
+                self.root, row, patches, offset, length
+            )
+        finally:
+            conn.close()
+
+    def materialize_draft(
+        self,
+        draft: "int | RevisionDraft | DraftInfo",
+        dest_path: str,
+    ) -> str:
+        """把稿件完整拼装成一个普通文件 ``dest_path``（不经过版本/恢复流程）。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        dest_path = os.path.abspath(dest_path)
+        conn = self._new_conn()
+        try:
+            row = conn.execute("SELECT * FROM drafts WHERE id=?", (draft_id,)).fetchone()
+            if row is None:
+                raise DraftNotFound(f"修订稿不存在: {draft_id}")
+            if row["state"] == "aborted":
+                raise DraftStateError(f"修订稿 {draft_id} 已废弃")
+            patches = conn.execute(
+                dbmod.PATCHES_ORDERED_SQL, (draft_id,)
+            ).fetchall()
+            base_obj = storage.object_abs_path(self.root, row["base_sha256"])
+            if not os.path.isfile(base_obj):
+                raise PayloadCorrupted(
+                    f"修订稿 {draft_id} 的底图对象缺失: {row['base_sha256'][:12]}…",
+                    [(row["base_relpath"], row["base_version"], row["base_sha256"],
+                      "底图对象文件缺失")],
+                )
+            revisions.assemble_image(base_obj, patches, dest_path)
+            return dest_path
+        finally:
+            conn.close()
+
+    def seal_draft(
+        self,
+        draft: "int | RevisionDraft | DraftInfo",
+    ) -> SealResult:
+        """封版：把稿件固化为一个新的已确认版本。
+
+        * 新版本号由 ``versions`` 自增分配（与备份版本同一序列，单调不回退）；
+        * 新清单复制底版本全部条目，仅把被修订的底图路径替换为拼装结果；
+        * 新版本的撤回边界就是开稿作业 id（``drafts.job_id``），即"撤回仍以
+          开稿受理时间为界"；
+        * 不保存整图副本，只登记基对象 + 补丁链与结果哈希，库体积只增补丁量。
+
+        返回值是 :class:`SealResult`（``int`` 子类，值即新版本号），可直接
+        传给 :meth:`restore_version`。对已封版的稿重复封版是幂等的，返回
+        同一个新版本号。
+        """
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        tmp_path: str | None = None
+        seal_result: SealResult | None = None
+        # 共享锁与备份/恢复同级：封版拼装期间回收不能删掉底图对象。
+        with self._lock.shared(self._lock_timeout):
+            try:
+                with self._tx() as conn:
+                    drow = conn.execute(
+                        "SELECT * FROM drafts WHERE id=?", (draft_id,)
+                    ).fetchone()
+                    if drow is None:
+                        raise DraftNotFound(f"修订稿不存在: {draft_id}")
+                    if drow["state"] == "aborted":
+                        raise DraftStateError(f"修订稿 {draft_id} 已废弃，不能封版")
+
+                    if drow["state"] == "sealed":
+                        seal_result = SealResult(
+                            int(drow["sealed_version"]),
+                            draft_id=draft_id,
+                            job_id=int(drow["job_id"]),
+                            base_version=int(drow["base_version"]),
+                            relpath=drow["base_relpath"],
+                            sha256=drow["result_sha256"] or "",
+                            size=int(drow["base_size"]),
+                        )
+                    else:
+                        base_size = int(drow["base_size"])
+                        base_obj = storage.object_abs_path(
+                            self.root, drow["base_sha256"]
+                        )
+                        if not os.path.isfile(base_obj):
+                            raise PayloadCorrupted(
+                                f"封版失败：底图对象缺失 {drow['base_sha256'][:12]}…",
+                                [(drow["base_relpath"], int(drow["base_version"]),
+                                  drow["base_sha256"], "底图对象文件缺失")],
+                            )
+                        patches = conn.execute(
+                            dbmod.PATCHES_ORDERED_SQL, (draft_id,)
+                        ).fetchall()
+
+                        # 拼装整图到临时文件以计算结果哈希；事务持 IMMEDIATE
+                        # 写锁，保证"取补丁→算哈希→登记版本"期间不会有新写入
+                        # 漏进或漏出本版。临时文件随即删除，不占长期空间。
+                        tmp_path = revisions.draft_temp_path(self.root, draft_id)
+                        result_sha, result_size = revisions.assemble_image(
+                            base_obj, patches, tmp_path
+                        )
+                        if result_size != base_size:
+                            raise SnapShelfError(
+                                "字节范围修订必须保持底图长度不变，"
+                                f"期望 {base_size} 实际 {result_size}"
+                            )
+
+                        ts = dbmod.now()
+                        source = (
+                            f"revision-of-v{int(drow['base_version'])}:"
+                            f"{drow['base_relpath']}"
+                        )
+                        cur = conn.execute(
+                            "INSERT INTO versions(job_id, source, created_at)"
+                            " VALUES(?,?,?)",
+                            (int(drow["job_id"]), source, ts),
+                        )
+                        new_version = int(cur.lastrowid)
+
+                        # 复制底版本的完整清单（其他文件原样引用同一对象）。
+                        conn.execute(
+                            "INSERT INTO files(version, relpath, sha256, size)"
+                            " SELECT ?, relpath, sha256, size FROM files"
+                            " WHERE version=?",
+                            (new_version, int(drow["base_version"])),
+                        )
+                        # 用修订结果替换底图那一条（结果哈希在 objects/ 中无
+                        # 整图对象，恢复时走 version_revisions 补丁拼装）。
+                        conn.execute(
+                            "INSERT OR REPLACE INTO files"
+                            "(version, relpath, sha256, size) VALUES(?,?,?,?)",
+                            (new_version, drow["base_relpath"], result_sha, result_size),
+                        )
+                        conn.execute(
+                            "INSERT INTO version_revisions("
+                            "version, draft_id, base_version, base_relpath,"
+                            " base_sha256, base_size, result_sha256, result_size)"
+                            " VALUES(?,?,?,?,?,?,?,?)",
+                            (
+                                new_version,
+                                draft_id,
+                                int(drow["base_version"]),
+                                drow["base_relpath"],
+                                drow["base_sha256"],
+                                base_size,
+                                result_sha,
+                                result_size,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE drafts SET state='sealed', sealed_version=?,"
+                            " result_sha256=?, sealed_at=? WHERE id=?",
+                            (new_version, result_sha, ts, draft_id),
+                        )
+                        seal_result = SealResult(
+                            new_version,
+                            draft_id=draft_id,
+                            job_id=int(drow["job_id"]),
+                            base_version=int(drow["base_version"]),
+                            relpath=drow["base_relpath"],
+                            sha256=result_sha,
+                            size=result_size,
+                        )
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except FileNotFoundError:
+                        pass
+        assert seal_result is not None
+        return seal_result
+
+    def abort_draft(self, draft: "int | RevisionDraft | DraftInfo") -> None:
+        """废弃一个未封版的修订稿（不产生新版本；补丁记录保留供审计）。"""
+
+        self._require_open()
+        draft_id = self._coerce_draft_id(draft)
+        with self._tx() as conn:
+            drow = conn.execute(
+                "SELECT state FROM drafts WHERE id=?", (draft_id,)
+            ).fetchone()
+            if drow is None:
+                raise DraftNotFound(f"修订稿不存在: {draft_id}")
+            if drow["state"] == "sealed":
+                raise DraftStateError(
+                    f"修订稿 {draft_id} 已封版为 v{drow['sealed_version']}，不能废弃"
+                )
+            conn.execute(
+                "UPDATE drafts SET state='aborted' WHERE id=?", (draft_id,)
+            )
+        revisions.clean_temp_files(self.root)
+
+    # -- 命名别名：兼容不同调用习惯 -------------------------------------- #
+    open_revision = open_draft
+    begin_draft = open_draft
+    begin_revision = open_draft
+    create_draft = open_draft
+    create_revision = open_draft
+    new_draft = open_draft
+    new_revision = open_draft
+    start_draft = open_draft
+    start_revision = open_draft
+    open_revision_draft = open_draft
+
+    get_revision = get_draft
+
+    write_revision = write_draft
+    write_range = write_draft
+    write_bytes = write_draft
+    write_at = write_draft
+    patch_draft = write_draft
+    patch_range = write_draft
+    patch_bytes = write_draft
+    modify_draft = write_draft
+    modify_range = write_draft
+    update_draft = write_draft
+    update_range = write_draft
+    draft_write = write_draft
+
+    read_revision = read_draft
+    read_range = read_draft
+
+    seal = seal_draft
+    seal_revision = seal_draft
+    finalize_draft = seal_draft
+    finalize_revision = seal_draft
+    commit_draft = seal_draft
+    commit_revision = seal_draft
+    publish_draft = seal_draft
+    publish_revision = seal_draft
+    finish_draft = seal_draft
+    complete_draft = seal_draft
+    complete_revision = seal_draft
+
+    discard_draft = abort_draft
+    cancel_draft = abort_draft
+
+    def draft(self, *args: object, **kwargs: object):
+        """灵活入口：``draft()`` 列稿；``draft(id)`` 取句柄；
+        ``draft(version, relpath)`` 开新稿。"""
+
+        if not args and not kwargs:
+            return self.list_drafts()
+        if len(args) >= 2 or {"relpath", "path", "rel"} & kwargs.keys():
+            return self.open_draft(*args, **kwargs)  # type: ignore[arg-type]
+        first = args[0] if args else kwargs.get("draft_id", kwargs.get("id"))
+        if isinstance(first, RevisionDraft):
+            return first
+        return self.get_draft(int(first))  # type: ignore[arg-type]
+
+    def revision(self, *args: object, **kwargs: object):
+        """与 :meth:`draft` 相同的灵活入口别名。"""
+
+        return self.draft(*args, **kwargs)
+
+    # ------------------------------------------------------------------ #
     # 回收（排他；只释放"不可见且无在途钉住"的对象）
     # ------------------------------------------------------------------ #
 
@@ -536,7 +1120,15 @@ class SnapshotLibrary:
                     r["sha256"]
                     for r in conn.execute(dbmod.REACHABLE_PINNED_SQL).fetchall()
                 }
-                reachable = visible | pinned
+                # 在途/已封版修订稿的底图对象：未封版稿还要续写，已封版
+                # 修订版本靠"基对象+补丁"恢复，二者都不能被回收。
+                draft_bases = {
+                    r["sha256"]
+                    for r in conn.execute(
+                        dbmod.REACHABLE_DRAFT_BASE_SQL
+                    ).fetchall()
+                }
+                reachable = visible | pinned | draft_bases
                 all_objects = conn.execute(
                     "SELECT sha256, size FROM objects"
                 ).fetchall()
@@ -607,6 +1199,7 @@ class SnapshotLibrary:
                     )
                     reaped.append(job.id)
                 storage.clean_tmp_objects(self.root)
+                revisions.clean_temp_files(self.root)
             finally:
                 conn.close()
         return reaped

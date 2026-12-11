@@ -82,3 +82,35 @@ class RestoreResult:
     version: int
     target: str
     delivered_files: int
+
+
+@dataclass(frozen=True)
+class DraftInfo:
+    """一个修订稿（从已有版本的某个底图文件开稿）的摘要。"""
+
+    id: int
+    job_id: int              # 开稿受理作业 id，即撤回边界 seq
+    base_version: int        # 底图所在的已确认版本号
+    relpath: str             # 底图在版本清单中的相对路径
+    base_sha256: str         # 底图内容寻址对象哈希
+    base_size: int           # 底图字节数（补丁只在该长度内改写）
+    state: str               # 'open' | 'sealed' | 'aborted'
+    sealed_version: int | None  # 封版后生成的新版本号
+    result_sha256: str | None   # 封版时整图（基图+补丁）的 SHA-256
+    created_at: float
+    sealed_at: float | None
+    patch_count: int = 0
+    patched_bytes: int = 0   # 全部已确认写入的载荷字节累计（含重叠）
+
+
+@dataclass(frozen=True)
+class DraftPatch:
+    """一笔已确认的字节范围写入（补丁）。"""
+
+    id: int
+    draft_id: int
+    offset: int
+    length: int
+    data: bytes
+    pid: int
+    created_at: float

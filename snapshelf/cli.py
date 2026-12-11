@@ -75,6 +75,36 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("withdrawals", help="列出撤回记录")
     sub.add_parser("gc", help="回收不可见且无在途引用的有效载荷")
     sub.add_parser("jobs", help="列出作业（含在途/已终结）")
+
+    # 修订稿（字节范围改底图）
+    p_dopen = sub.add_parser(
+        "draft-open", help="从已有版本的某个文件（底图）开修订稿"
+    )
+    p_dopen.add_argument("--version", type=int, required=True, help="底图所在版本号")
+    p_dopen.add_argument("--path", required=True, help="底图在版本清单中的相对路径")
+
+    p_dwrite = sub.add_parser(
+        "draft-write", help="向修订稿的指定字节偏移写入一段（确认即持久化）"
+    )
+    p_dwrite.add_argument("--draft", type=int, required=True, help="修订稿 id")
+    p_dwrite.add_argument("--offset", type=int, required=True, help="字节偏移")
+    src_group = p_dwrite.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--data-file", help="从该文件读取要写入的字节")
+    src_group.add_argument("--hex", help="以十六进制给出要写入的字节")
+
+    p_dread = sub.add_parser("draft-read", help="读取修订稿当前内容的一个区间")
+    p_dread.add_argument("--draft", type=int, required=True)
+    p_dread.add_argument("--offset", type=int, default=0)
+    p_dread.add_argument("--length", type=int, default=None)
+    p_dread.add_argument("--out", help="把读到的字节写入该文件（默认输出到 stdout）")
+
+    p_dseal = sub.add_parser("draft-seal", help="封版：生成新的可恢复版本")
+    p_dseal.add_argument("--draft", type=int, required=True)
+
+    p_dabort = sub.add_parser("draft-abort", help="废弃未封版的修订稿")
+    p_dabort.add_argument("--draft", type=int, required=True)
+
+    sub.add_parser("drafts", help="列出全部修订稿")
     return parser
 
 
@@ -158,6 +188,65 @@ def _dispatch(lib: SnapshotLibrary, args: argparse.Namespace) -> int:
             print(
                 f"#{job.id:<5} {job.kind:<9} {job.state:<10}{extra}"
                 f"  {_fmt_ts(job.created_at)}  {job.detail}"
+            )
+        return 0
+
+    if cmd == "draft-open":
+        draft = lib.open_draft(args.version, args.path)
+        print(
+            f"修订稿已开：draft={draft.id} 边界seq={draft.job_id} "
+            f"底图 v{args.version}:{args.path}（{draft.size} 字节）"
+        )
+        return 0
+
+    if cmd == "draft-write":
+        if args.data_file:
+            with open(args.data_file, "rb") as fh:
+                data = fh.read()
+        else:
+            data = bytes.fromhex(args.hex or "")
+        ack = lib.write_draft(args.draft, args.offset, data)
+        print(
+            f"写入已确认：patch_seq={int(ack)} draft={args.draft} "
+            f"offset={args.offset} length={len(data)}"
+        )
+        return 0
+
+    if cmd == "draft-read":
+        data = lib.read_draft(args.draft, args.offset, args.length)
+        if args.out:
+            with open(args.out, "wb") as fh:
+                fh.write(data)
+            print(f"已读出 {len(data)} 字节到 {args.out}")
+        else:
+            sys.stdout.buffer.write(data)
+        return 0
+
+    if cmd == "draft-seal":
+        result = lib.seal_draft(args.draft)
+        print(
+            f"封版完成：draft={args.draft} -> 新版本 v{int(result)}"
+            f"（边界seq={result.job_id}，路径={result.relpath}，"
+            f"结果sha256={result.sha256[:16]}…）"
+        )
+        return 0
+
+    if cmd == "draft-abort":
+        lib.abort_draft(args.draft)
+        print(f"修订稿 {args.draft} 已废弃（不产生新版本）")
+        return 0
+
+    if cmd == "drafts":
+        drafts = lib.list_drafts()
+        if not drafts:
+            print("（暂无修订稿）")
+        for d in drafts:
+            sealed = f" -> v{d.sealed_version}" if d.sealed_version else ""
+            print(
+                f"draft={d.id:<4} {d.state:<7} 边界seq={d.job_id:<5} "
+                f"底图 v{d.base_version}:{d.relpath} ({d.base_size}B)"
+                f" 补丁 {d.patch_count} 笔 / 累计 {d.patched_bytes}B{sealed}"
+                f"  {_fmt_ts(d.created_at)}"
             )
         return 0
 

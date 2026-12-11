@@ -6,6 +6,11 @@
 - 纯 Python 标准库实现，无第三方依赖，不访问任何外部服务。
 - 支持：备份、列版本/文件、按版本恢复到**新目录**、按相对路径撤回、垃圾回收。
 - 相同内容在库里物理上只保留**一份**有效载荷（SHA-256 内容寻址）。
+- **修订稿**：原素材移走后，仍可从任意已确认版本的某个文件（"底图"）开稿，
+  按**字节范围**并发改写；每笔写入确认即持久化，多进程改同一稿的不同位置
+  互不丢失，同一段落以后一次写入为准；封版生成新版本，新旧两版按各自版本号
+  恢复，撤回边界以**开稿受理时间**为界。补丁式存储保证 32 MiB 底图累计改写
+  1 MiB 后，封版回收的库体积仍远低于 48 MiB。
 
 ## 环境要求
 
@@ -20,8 +25,10 @@
 python3 -I run_tests.py
 ```
 
-预期：22 个测试全部 `OK`，端到端约 6–10 秒（预算 80 秒），结果末尾打印
-`失败 0 | 错误 0`。多进程用例会真实 `spawn` 子进程并模拟 `SIGKILL` 崩溃。
+预期：40 个测试全部 `OK`（22 个既有端到端测试 + 18 个修订稿测试，含
+32 MiB 底图 / SIGKILL / 5 秒续写 / 48 MiB 体积预算用例），端到端约 10–20 秒
+（预算 80 秒），结果末尾打印 `失败 0 | 错误 0`。多进程用例会真实 `spawn`
+子进程并模拟 `SIGKILL` 崩溃。
 
 > `-I` 是隔离模式，忽略环境变量与当前目录中的同名模块，避免被植入的
 > `json.py` 之类文件干扰。不加 `-I` 也可以运行：`python3 run_tests.py`。
@@ -56,6 +63,51 @@ lib.restore_version(1, "./restore-v1")
 lib.garbage_collect()
 ```
 
+### 修订稿：原素材移走后，按字节范围改底图
+
+```python
+# 假设 v1 的清单里有一张 32 MiB 底图 art/base.img；源素材目录此时已移走。
+draft = lib.open_draft(1, "art/base.img")     # 开稿只落元数据，不复制 32 MiB
+
+# 每笔写入是一个短事务：返回 WriteAck（int 子类，值为补丁序号）时即已确认。
+ack = draft.write(offset=1024, data=b"new-segment-bytes")
+draft.write_range(4096, b"\x00" * 64)         # write_range / patch 等别名同义
+
+# 多个进程可拿同一个 draft.id 各自重挂载、写不同区间（见 tests/_claude_rev_workers.py）：
+other = SnapshotLibrary(libdir).get_draft(draft.id)
+other.write(8192, b"from-another-process")
+
+# 读取当前稿（基图叠加全部已确认补丁）；也可 draft.read(offset, length) 读区间。
+image = draft.read()
+
+# 封版：生成下一个版本号（返回值就是 int 版本号，可直接用于恢复）。
+new_version = int(draft.seal())               # 例如 2
+lib.restore_version(1, "./restore-v1")        # 旧版：原始 32 MiB 底图
+lib.restore_version(new_version, "./restore-v2")  # 新版：基图 + 全部字节改写
+
+lib.garbage_collect()                         # 底图对象仍被旧版/修订链引用，不回收
+```
+
+语义保证：
+
+- **开稿受理即边界**：开稿在 `jobs` 落一条 `draft` 作业并提交，其 id 与撤回
+  墓碑 `seq` 同一单调序列；封版新版本的 `versions.job_id` 复用它，所以
+  “撤回仍以开稿受理时间为界”直接沿用既有可见性规则（开稿后受理的撤回会
+  隐藏封版后的修订路径，开稿前的撤回不影响开稿后封版的新稿）。
+- **并发与后写为准**：每笔确认写入是 `draft_patches` 一行 BLOB 补丁，按自增
+  id（确认先后）顺序叠加；不同区间的补丁全部保留，同一区间重叠时后一笔覆盖
+  前一笔（整段应用，不会字节拼接损坏）。
+- **崩溃与 5 秒预算**：已确认补丁随 SQLite 事务持久化，写入进程被 SIGKILL
+  不丢；重开库不复制/哈希整图、不重放数据，只做元数据清理，实测
+  “重开库 → 首笔续写确认”为数毫秒（预算 5 秒）。
+- **体积预算**：封版不物化整图副本，新版本只登记“基对象 + 补丁链 + 结果
+  SHA-256”，恢复时在暂存目录现场拼装。32 MiB 底图 + 累计 1 MiB 改写 +
+  SQLite/ WAL 后，库与 `drafts/` 工作文件按 inode 去重的逻辑长度约
+  33 MiB（上限 48 MiB）。
+- 封版前 `list_versions()` 只有旧版本，草稿不是可恢复版本；封版后新旧两版
+  都能按各自原版本号恢复。重复封版幂等返回同一新版本号；`abort_draft()`
+  可废弃未封版稿。
+
 ## 命令行用法
 
 ```bash
@@ -67,6 +119,12 @@ python3 snapshelf/cli.py --lib ./snaplib withdraw --path textures/scratch.tmp
 python3 snapshelf/cli.py --lib ./snaplib withdrawals
 python3 snapshelf/cli.py --lib ./snaplib gc
 python3 snapshelf/cli.py --lib ./snaplib jobs
+# 修订稿（字节范围改底图）
+python3 snapshelf/cli.py --lib ./snaplib draft-open --version 1 --path art/base.img
+python3 snapshelf/cli.py --lib ./snaplib draft-write --draft 1 --offset 1024 --data-file patch.bin
+python3 snapshelf/cli.py --lib ./snaplib draft-read --draft 1 --offset 0 --length 4096 --out head.bin
+python3 snapshelf/cli.py --lib ./snaplib drafts
+python3 snapshelf/cli.py --lib ./snaplib draft-seal --draft 1
 ```
 
 也可先 `cd` 到项目根用模块方式：`python3 -m snapshelf.cli ...`。
@@ -123,23 +181,45 @@ python3 snapshelf/cli.py --lib ./snaplib jobs
   并清理未完成的 `.tmp-*` 对象。**已确认**的备份与撤回因已落库而完整保留。
   生产默认孤儿阈值 30 秒（`stale_age` 可调）。
 
+### 6. 修订稿：补丁链而非整图副本
+
+- `drafts` 表记录稿（开稿作业 id、底图版本/路径/哈希/尺寸、状态、封版版本），
+  `draft_patches` 表每行一笔**已确认**的字节范围写入（`offset/length/data BLOB`），
+  `version_revisions` 记录封版新版本与底图/补丁链的对应。
+- 开稿与每笔写入都先提交 SQLite 事务；写入确认返回时补丁已 durable。多进程
+  并发写入由 `BEGIN IMMEDIATE` + `busy_timeout` 串行化，补丁行按自增 id 全序
+  叠加：不同区间都保留，重叠区间后写为准。
+- 封版在一个 IMMEDIATE 事务内完成"取补丁 → 拼装整图算结果哈希 → 复制底版本
+  清单并替换修订路径 → 登记版本/修订链/稿状态"，期间新写入要么先于封版提交
+  （被包含），要么在封版后被状态检查拒绝，无漏补丁窗口。
+- 恢复修订版本时核验底图对象哈希，再把"基对象 + 补丁"拼装到暂存目录并复核
+  结果哈希；回收的可达集额外包含 `open/sealed` 稿的底图对象，撤回可见性、
+  恢复拦截、崩溃清理全部复用既有机制。
+- 量化保证由 `tests/test_revisions.py` 中两个 32 MiB 用例真实校验：4 进程
+  各写 256 KiB（合计 1 MiB）后全部 `SIGKILL`，重开库到首笔续写确认 < 5 秒
+  （实测数毫秒），全部确认字节逐位正确；封版 + GC 后按 `(st_dev, st_ino)`
+  去重统计库逻辑长度 ≤ 48 MiB（实测约 33 MiB）。
+
 ## 目录结构
 
 ```
 snapshelf/
   __init__.py     对外 API 与异常
-  errors.py       异常类型
-  models.py       数据模型（Job/VersionInfo/FileEntry/...）
+  errors.py       异常类型（含修订稿/字节范围错误）
+  models.py       数据模型（Job/VersionInfo/FileEntry/DraftInfo/DraftPatch/...）
   paths.py        相对路径规范化、对象路径、源目录遍历
   locking.py      fcntl 共享/排他文件锁
-  db.py           SQLite schema、连接、可见性/可达性查询
+  db.py           SQLite schema（v2：drafts/draft_patches/version_revisions）、连接、查询
   storage.py      流式哈希、对象原子发布、核验、回收删除
-  library.py      核心库（备份/恢复/撤回/回收/崩溃清理）
-  cli.py          命令行入口
+  revisions.py    修订稿句柄、WriteAck/SealResult、补丁叠加与整图拼装
+  library.py      核心库（备份/恢复/撤回/修订稿/回收/崩溃清理）
+  cli.py          命令行入口（含 draft-open/write/read/seal、drafts）
 tests/
-  test_snapshelf.py  22 个端到端测试（含多进程与崩溃恢复）
-  _workers.py        多进程测试 worker
-run_tests.py        一条命令的测试入口
+  test_snapshelf.py    22 个端到端测试（含多进程与崩溃恢复）
+  test_revisions.py    18 个修订稿测试（并发/边界/撤回/32MiB 崩溃与体积）
+  _workers.py          既有多进程测试 worker
+  _claude_rev_workers.py 修订稿多进程/SIGKILL worker
+run_tests.py        一条命令的测试入口（发现 tests/test_*.py）
 demo.py             制图工作站场景演示
 requirements.txt    仅声明 Python 版本，无第三方依赖
 ```

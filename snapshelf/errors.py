@@ -32,3 +32,22 @@ class LibraryClosed(SnapShelfError):
 
 class InvalidPath(SnapShelfError):
     """相对路径不合法（绝对路径、包含 ``..``、空路径等）。"""
+
+
+class DraftError(SnapShelfError):
+    """修订稿相关错误的基类。"""
+
+
+class DraftNotFound(DraftError):
+    """指定的修订稿不存在。"""
+
+
+class DraftStateError(DraftError):
+    """修订稿状态不允许该操作（例如已封版后继续写入、已废弃后封版）。"""
+
+
+class InvalidByteRange(DraftError, ValueError):
+    """字节范围写入非法（偏移为负、长度为负、超出底图大小等）。
+
+    同时是 :class:`ValueError`，便于调用方按标准范围错误捕获。
+    """

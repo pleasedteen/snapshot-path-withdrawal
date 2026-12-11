@@ -15,7 +15,7 @@ import os
 import sqlite3
 import time
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -26,9 +26,10 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 -- 在途/已终结操作。id 单调递增，同时充当"受理序号"。
+-- kind='draft'：开修订稿受理作业；其 id 即该稿封版后新版本的撤回边界 seq。
 CREATE TABLE IF NOT EXISTS jobs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind       TEXT NOT NULL CHECK (kind IN ('backup','restore','withdraw','gc')),
+    kind       TEXT NOT NULL CHECK (kind IN ('backup','restore','withdraw','gc','draft')),
     state      TEXT NOT NULL CHECK (state IN ('accepted','running','committed','failed')),
     version    INTEGER,
     detail     TEXT NOT NULL DEFAULT '',
@@ -79,6 +80,74 @@ CREATE TABLE IF NOT EXISTS job_pins (
     PRIMARY KEY (job_id, sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_pins_sha ON job_pins(sha256);
+
+-- 修订稿：从某个已确认版本的某个文件（"底图"）开稿，按字节范围打补丁。
+-- job_id 是开稿受理作业 id，全库单调；封版产生的新版本 versions.job_id
+-- 直接复用它，因此"撤回边界 = 开稿受理时间"与普通备份完全同构。
+CREATE TABLE IF NOT EXISTS drafts (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id         INTEGER NOT NULL UNIQUE,
+    base_version   INTEGER NOT NULL,
+    base_relpath   TEXT NOT NULL,
+    base_sha256    TEXT NOT NULL,
+    base_size      INTEGER NOT NULL,
+    state          TEXT NOT NULL DEFAULT 'open'
+                     CHECK (state IN ('open','sealed','aborted')),
+    sealed_version INTEGER,
+    result_sha256  TEXT,
+    created_at     REAL NOT NULL,
+    sealed_at      REAL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_base ON drafts(base_version, base_relpath);
+CREATE INDEX IF NOT EXISTS idx_drafts_state ON drafts(state);
+
+-- 每一笔"已确认"的字节范围写入就是一行补丁；按 id（= 确认先后）顺序叠加，
+-- 同一段落以后写入为准。补丁数据直接存 SQLite BLOB：确认即一次已提交事务，
+-- 强杀进程不丢已确认修改；累计改写 1 MiB 时这里只占约 1 MiB。
+CREATE TABLE IF NOT EXISTS draft_patches (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    draft_id   INTEGER NOT NULL,
+    offset     INTEGER NOT NULL,
+    length     INTEGER NOT NULL,
+    data       BLOB NOT NULL,
+    pid        INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_patches_draft ON draft_patches(draft_id, id);
+
+-- 封版后新版本与修订稿/底图的对应关系。新版本的清单是底版本清单的拷贝，
+-- 仅被修订的那一个 relpath 替换为"基对象 + 全部补丁"的逻辑结果
+-- （files.sha256 登记的是拼装结果哈希，但 objects/ 里不存整图副本，
+--  从而 32 MiB 底图 + 1 MiB 改写不会膨胀成两份 32 MiB）。
+CREATE TABLE IF NOT EXISTS version_revisions (
+    version       INTEGER PRIMARY KEY,
+    draft_id      INTEGER NOT NULL UNIQUE,
+    base_version  INTEGER NOT NULL,
+    base_relpath  TEXT NOT NULL,
+    base_sha256   TEXT NOT NULL,
+    base_size     INTEGER NOT NULL,
+    result_sha256 TEXT NOT NULL,
+    result_size   INTEGER NOT NULL
+);
+"""
+
+# 旧库（schema_version=1）的 jobs CHECK 不含 'draft'，用 SQLite 官方
+# 表重建流程升级；新库的 SCHEMA 已含新约束，此迁移为空操作。
+JOBS_REBUILD_SQL = """
+CREATE TABLE jobs_new (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL CHECK (kind IN ('backup','restore','withdraw','gc','draft')),
+    state      TEXT NOT NULL CHECK (state IN ('accepted','running','committed','failed')),
+    version    INTEGER,
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    heartbeat  REAL NOT NULL
+);
+INSERT INTO jobs_new(id, kind, state, version, detail, created_at, heartbeat)
+SELECT id, kind, state, version, detail, created_at, heartbeat FROM jobs;
+DROP TABLE jobs;
+ALTER TABLE jobs_new RENAME TO jobs;
+CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
 """
 
 
@@ -98,11 +167,26 @@ def initialize(conn: sqlite3.Connection) -> None:
     """建库（幂等）并写入 schema 版本。"""
 
     conn.executescript(SCHEMA)
+    _migrate_jobs_kind(conn)
     conn.execute(
         "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-        "ON CONFLICT(key) DO NOTHING",
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (str(SCHEMA_VERSION),),
     )
+
+
+def _migrate_jobs_kind(conn: sqlite3.Connection) -> None:
+    """把 v1 旧库的 jobs 表约束升级到含 'draft' 的新定义（幂等）。"""
+
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+    ).fetchone()
+    if row is None:
+        return
+    create_sql = (row[0] or "") if not isinstance(row, sqlite3.Row) else row["sql"]
+    if "'draft'" in create_sql:
+        return
+    conn.executescript(JOBS_REBUILD_SQL)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +228,48 @@ REACHABLE_PINNED_SQL = """
 SELECT DISTINCT p.sha256
 FROM job_pins p JOIN jobs j ON j.id = p.job_id
 WHERE j.state IN ('accepted', 'running')
+"""
+
+# 回收：修订稿（含未封版与已封版）的底图对象必须保留——
+# 未封版稿还在被续写，已封版修订版本要靠"基对象 + 补丁"恢复。
+REACHABLE_DRAFT_BASE_SQL = """
+SELECT DISTINCT base_sha256 AS sha256
+FROM drafts
+WHERE state IN ('open', 'sealed')
+"""
+
+# 取某封版修订版本的修订来源（每个版本至多一条）。
+REVISION_BY_VERSION_SQL = """
+SELECT version, draft_id, base_version, base_relpath,
+       base_sha256, base_size, result_sha256, result_size
+FROM version_revisions
+WHERE version = ?
+"""
+
+# 一笔稿的全部已确认补丁，按确认先后（自增 id）应用。
+PATCHES_ORDERED_SQL = """
+SELECT id, draft_id, offset, length, data, pid, created_at
+FROM draft_patches
+WHERE draft_id = ?
+ORDER BY id
+"""
+
+DRAFT_BY_ID_SQL = """
+SELECT d.*,
+       (SELECT COUNT(*) FROM draft_patches p WHERE p.draft_id = d.id) AS patch_count,
+        COALESCE((SELECT SUM(length) FROM draft_patches p WHERE p.draft_id = d.id), 0)
+            AS patched_bytes
+FROM drafts d
+WHERE d.id = ?
+"""
+
+DRAFTS_LIST_SQL = """
+SELECT d.*,
+       (SELECT COUNT(*) FROM draft_patches p WHERE p.draft_id = d.id) AS patch_count,
+        COALESCE((SELECT SUM(length) FROM draft_patches p WHERE p.draft_id = d.id), 0)
+            AS patched_bytes
+FROM drafts d
+ORDER BY d.id
 """
 
 
